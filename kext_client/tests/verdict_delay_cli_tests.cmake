@@ -25,6 +25,12 @@ function(check_parse expected)
     if(expected EQUAL 0 AND NOT output MATCHES "EnableInboundUdpCacheMissPidFallback=0")
         message(FATAL_ERROR "Help does not document the disabled registry value")
     endif()
+    if(expected EQUAL 0 AND NOT output MATCHES "--verdict-packet-only")
+        message(FATAL_ERROR "Help does not document the packet-only verdict filter")
+    endif()
+    if(expected EQUAL 0 AND NOT output MATCHES "Matching ALE requests \\(layer=4\\) get Accept instead")
+        message(FATAL_ERROR "Help does not document one-shot ALE Accept with the packet-only filter")
+    endif()
     if(expected EQUAL 0 AND output MATCHES "redirect-")
         message(FATAL_ERROR "Help still advertises unsupported redirection")
     endif()
@@ -70,7 +76,23 @@ message(STATUS "PASS: verdict delay CLI validation")
 
 foreach(verdict IN ITEMS accept permanent-accept block drop permanent-block permanent-drop)
     check_parse(0 --verdict "${verdict}")
+    check_parse(0 --verdict "${verdict}" --verdict-packet-only)
+    check_parse(0 --verdict-packet-only --verdict "${verdict}" --match 127.0.0.1:9999)
+    check_parse(0 --verdict "${verdict}" --match "[::1]:9999" --verdict-packet-only
+                  --verdict-delay-ms 1 --no-verdicts)
 endforeach()
+
+execute_process(
+    COMMAND "${MONITOR}" --duration 1 --help --verdict-packet-only
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error
+    TIMEOUT 5
+)
+if(NOT "${result}" STREQUAL "2" OR
+   NOT output MATCHES "ERROR: --verdict-packet-only requires --verdict")
+    message(FATAL_ERROR "Packet-only filter without verdict was not rejected: ${result}\n${output}${error}")
+endif()
 
 foreach(verdict IN ITEMS redirect-dns redirect-tunnel redirect-split)
     execute_process(

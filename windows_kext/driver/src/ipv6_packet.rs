@@ -23,7 +23,7 @@ pub(crate) struct Ipv6Headers {
     /// A routing header with Segments Left greater than zero was encountered.
     /// In that case the final destination needed by the pseudo-header is not
     /// necessarily the destination in the IPv6 base header.
-    active_routing_header: bool,
+    pub(crate) active_routing_header: bool,
     /// True when the walk reached an upper-layer protocol within the limit.
     pub(crate) resolved: bool,
 }

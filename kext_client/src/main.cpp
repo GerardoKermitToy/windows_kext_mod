@@ -83,6 +83,7 @@ struct Options {
     // to stop this program. Use --duration so the run ends on its own.
     pmkext::Verdict alt_verdict = pmkext::Verdict::PermanentAccept;
     bool has_alt = false;
+    bool verdict_packet_only = false;
     bool has_match = false;
     bool has_match_port = false;
     std::string alt_match_ip;      // normalized with the event address formatter
@@ -302,7 +303,7 @@ void PrintUsage() {
         "                   WARNING: the driver blocks pending packets until a\n"
         "                   verdict arrives, so traffic stalls. Diagnostic only.\n"
         "\n"
-        "  --verdict V [--match IP[:PORT]]\n"
+        "  --verdict V [--match IP[:PORT]] [--verdict-packet-only]\n"
         "                   answer connections with verdict V.\n"
         "                   V: accept | permanent-accept\n"
         "                      | block | drop | permanent-block | permanent-drop\n"
@@ -323,6 +324,12 @@ void PrintUsage() {
         "                   take this machine off the network, including the\n"
         "                   session you would need to stop this program. Pair it\n"
         "                   with --duration so the run ends on its own.\n"
+        "\n"
+        "  --verdict-packet-only\n"
+        "                   apply --verdict only at the IP packet layer (layer=3).\n"
+        "                   Matching ALE requests (layer=4) get Accept instead,\n"
+        "                   not PermanentAccept, so packet verdicts remain possible.\n"
+        "                   Requires --verdict; --match still limits the rule.\n"
         "\n"
         "  --help           this text.\n"
         "\n"
@@ -442,6 +449,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& opt) {
                 return false;
             }
             opt.verdict_delay_ms = static_cast<unsigned>(delay);
+        } else if (a == L"--verdict-packet-only") {
+            opt.verdict_packet_only = true;
         } else if (a == L"--verdict") {
             if (i + 1 >= argc) {
                 std::printf("ERROR: --verdict needs a value\n");
@@ -638,6 +647,11 @@ bool ParseArgs(int argc, wchar_t** argv, Options& opt) {
     // allowed, with a warning printed at startup.
     if (!opt.has_alt && opt.has_match) {
         std::printf("ERROR: --match given without --verdict\n");
+        return false;
+    }
+
+    if (opt.verdict_packet_only && !opt.has_alt) {
+        std::printf("ERROR: --verdict-packet-only requires --verdict\n");
         return false;
     }
 
@@ -902,6 +916,11 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             std::printf("Answering every connection with PermanentAccept.\n");
         }
+        if (opt.send_verdicts && opt.verdict_packet_only) {
+            std::printf("Packet-only verdict filter: matching ALE requests get Accept; "
+                        "%s applies only at layer 3 (network).\n",
+                        pmkext::ToString(opt.alt_verdict));
+        }
         if (opt.send_verdicts && opt.verdict_delay_ms > 0) {
             std::printf("Delaying %s by %u ms.\n",
                         opt.has_match ? "only matching verdicts" : "each automatic verdict",
@@ -988,7 +1007,9 @@ int wmain(int argc, wchar_t** argv) {
             (!opt.has_match ||
              (c.RemoteIpString() == opt.alt_match_ip &&
               (!opt.has_match_port || c.remote_port == opt.alt_match_port)))) {
-            verdict = opt.alt_verdict;
+            // ALE must remain one-shot: PermanentAccept would bypass packet verdicts.
+            verdict = opt.verdict_packet_only && c.payload_layer != 3 ?
+                pmkext::Verdict::Accept : opt.alt_verdict;
             matched = true;
         }
 

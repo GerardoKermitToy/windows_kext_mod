@@ -234,6 +234,27 @@ pub struct TransportPacketList {
 }
 
 impl TransportPacketList {
+    /// Inbound ALE clones already include their IP header and can be rejected
+    /// through the network injector. Outbound ALE keeps native block semantics.
+    pub fn inbound_network_info(&self) -> Option<InjectInfo> {
+        if !self.inbound {
+            return None;
+        }
+        Some(InjectInfo {
+            ipv6: self.ipv6,
+            inbound: true,
+            loopback: self.loopback,
+            compartment_id: self.compartment_id,
+            interface_index: self.interface_index,
+            sub_interface_index: self.sub_interface_index,
+        })
+    }
+
+    /// Receiving endpoint already saved with an inbound ALE packet; zero means absent.
+    pub fn inbound_endpoint(&self) -> Option<u64> {
+        self.inbound.then_some(self.endpoint_handle)
+    }
+
     /// Outbound UDP clones already contain their IP header and need no live socket.
     pub fn is_endpoint_independent(&self) -> bool {
         self.protocol == TransportProtocol::Udp && !self.inbound
@@ -1276,6 +1297,51 @@ mod tests {
                 );
                 for status in [0, 1, 0xc000_021bu32 as i32, 0xc000_009au32 as i32] {
                     assert!(!is_recaptured_network_completion(path, status, recaptured));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_inbound_ale_clones_expose_network_rejection_metadata() {
+        for inbound in [false, true] {
+            for ipv6 in [false, true] {
+                for loopback in [false, true] {
+                    // No native or heap storage is owned here. Avoid linking
+                    // the kernel-only NBL destructor into this user-mode test.
+                    let packet = core::mem::ManuallyDrop::new(super::TransportPacketList {
+                        protocol: TransportProtocol::Tcp,
+                        ipv6,
+                        // No native packet is needed to test the stored routing
+                        // metadata; the borrowed null wrapper owns no allocation.
+                        net_buffer_list: unsafe { super::NetBufferList::new(core::ptr::null_mut()) },
+                        event_data_offset: if ipv6 { 40 } else { 20 },
+                        remote_ip: [0; 16],
+                        endpoint_handle: 0,
+                        multicast_instance_id: 0,
+                        remote_scope_id: unsafe { core::mem::zeroed() },
+                        control_data: None,
+                        inbound,
+                        loopback,
+                        completion: InjectionCompletion {
+                            path: InjectionPath::for_transport(inbound),
+                            failure_callback: None,
+                        },
+                        compartment_id: Some(7),
+                        interface_index: 20,
+                        sub_interface_index: 3,
+                        send_params: unsafe { core::mem::zeroed() },
+                    });
+                    let info = packet.inbound_network_info();
+                    assert_eq!(info.is_some(), inbound);
+                    if let Some(info) = info {
+                        assert!(info.inbound);
+                        assert_eq!(info.ipv6, ipv6);
+                        assert_eq!(info.loopback, loopback);
+                        assert_eq!(info.compartment_id, Some(7));
+                        assert_eq!(info.interface_index, 20);
+                        assert_eq!(info.sub_interface_index, 3);
+                    }
                 }
             }
         }

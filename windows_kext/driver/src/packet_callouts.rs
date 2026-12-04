@@ -575,7 +575,28 @@ fn ip_packet_layer(
                         data.action_permit();
                         continue;
                     }
-                    Verdict::Block | Verdict::PermanentBlock => {
+                    Verdict::Block => {
+                        // Own the rejection: ABSORB suppresses a second native
+                        // TCP/IP error. Clone every NET_BUFFER, just like pending
+                        // decisions, so each real packet gets at most one reply.
+                        data.block_and_absorb();
+                        let info = packet_inject_info(
+                            &data,
+                            &fields,
+                            &mut routing_info,
+                            &mut interface_index_cache,
+                            direction,
+                            ipv6,
+                            key.is_loopback(),
+                        );
+                        if let Err(err) = clone_packet(device, nbl, info)
+                            .and_then(|packet| device.reject_packet(packet))
+                        {
+                            crate::err!("failed to reject cached Block packet: {}", err);
+                        }
+                        continue;
+                    }
+                    Verdict::PermanentBlock => {
                         data.action_block_hard();
                         continue;
                     }

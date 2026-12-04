@@ -114,7 +114,7 @@ fn remote_endpoint_from_key<T: Connection>(
 
 /// Usually one connection generation, with allocation reserved for tuple reuse.
 ///
-/// Ended generations remain addressable for late packets for one minute. Keeping
+/// Ended generations remain addressable for late packets until cleanup. Keeping
 /// the common case inline avoids one allocation per active remote endpoint. A small
 /// vector is created only when the same remote endpoint has retained generations or
 /// is shared by connections on different local addresses.
@@ -975,16 +975,20 @@ impl<T: Connection + Clone> ConnectionMap<T> {
         self.0.clear();
     }
 
-    /// Removes ended history after its one-minute late-packet grace period.
+    /// Removes ended history after 15 seconds for UDP, one minute otherwise.
     /// This pass retains all live entries regardless of inactivity. Idle-expirable
     /// untracked entries are ended separately by `end_inactive_untracked_connections`.
     pub fn clean_ended_connections(&mut self) {
         let now = get_monotonic_timestamp_ms();
         let before_one_minute = now.saturating_sub(Duration::from_secs(60).as_millis() as u64);
+        let before_udp = now.saturating_sub(Duration::from_secs(15).as_millis() as u64);
 
         for connections in self.0.values_mut() {
             connections.retain(|connection| {
-                !connection.has_ended() || connection.get_end_time() >= before_one_minute
+                !connection.has_ended() || connection.get_end_time() >= match connection.get_protocol() {
+                    IpProtocol::Udp => before_udp,
+                    _ => before_one_minute,
+                }
             });
         }
         self.0.retain(|_, connections| !connections.is_empty());
@@ -1640,12 +1644,18 @@ mod tests {
 
     #[test]
     fn cleanup_removes_ended_entry_after_grace_period() {
-        let tuple = key([203, 0, 113, 2], 443);
-        let mut map = ConnectionMap::new();
-        map.add(ended(&tuple, 10));
-
-        map.clean_ended_connections();
-        assert_eq!(map.get_count(), 0);
+        let now = super::get_monotonic_timestamp_ms();
+        for (protocol, grace_ms) in [(IpProtocol::Udp, 15_000), (IpProtocol::Tcp, 60_000)] {
+            for age_ms in [grace_ms - 1, grace_ms, grace_ms + 1] {
+                let tuple = Key { protocol, ..key([203, 0, 113, 2], 443) };
+                let mut conn = live(&tuple, 10);
+                conn.end(now - age_ms);
+                let mut map = ConnectionMap::new();
+                map.add(conn);
+                map.clean_ended_connections();
+                assert_eq!(map.get_count(), usize::from(age_ms <= grace_ms));
+            }
+        }
     }
 
     #[test]

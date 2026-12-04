@@ -92,19 +92,22 @@ def udp_probe(family, address, server, verdict, connected, records, monitor, udp
             client.connect(target)
         errors = []
         requests = []
+        submitted = 0
         for index in range(3):
             payload = f'outbound-udp-{connected}-{index}'.encode()
             try:
                 sent = client.send(payload) if connected else client.sendto(payload, target)
                 assert sent == len(payload)
+                submitted += 1
             except OSError as error:
                 errors.append(getattr(error, 'winerror', None))
                 assert verdict == 'block', repr(error)
-                # Native hard blocks can fail sends with WSAEACCES. The optional
-                # ALE experiment can also fail its initial send with WSAEINVAL.
-                allowed_errors = (10013, 10022) if udp_at_ale else (10013,)
+                # Packet-layer Block returns ICMP Port Unreachable, which can
+                # surface asynchronously as WSAECONNRESET on the next send.
+                # ALE hard blocks retain their native WSAEACCES/WSAEINVAL errors.
+                allowed_errors = (10013, 10022) if udp_at_ale else (10013, 10054)
                 assert errors[-1] in allowed_errors, repr(error)
-            expected_requests = 1 if verdict == 'block' else index + 1
+            expected_requests = 1 if verdict == 'block' and udp_at_ale else submitted
             requests = wait_for_verdict(records, monitor, 17, client.getsockname()[1],
                                         target[1], verdict.title(), count=expected_requests)
             if verdict == 'accept':
@@ -124,13 +127,14 @@ def udp_probe(family, address, server, verdict, connected, records, monitor, udp
         if verdict == 'block':
             # Give the monitor two polling intervals to expose unwanted requests.
             time.sleep(0.2)
+            expected_requests = 1 if udp_at_ale else submitted
             requests = wait_for_verdict(records, monitor, 17, client.getsockname()[1],
-                                        target[1], 'Block')
-            assert len(requests) == 1, requests
+                                        target[1], 'Block', count=expected_requests)
+            assert (udp_at_ale or submitted > 0) and len(requests) == expected_requests, requests
             expected_layer = '4' if udp_at_ale else '3'
             assert all(event['layer'] == expected_layer for event in requests), requests
         return dict(protocol='UDP', verdict=verdict, connected=connected,
-                    send_errors=errors, verdict_requests=len(requests))
+                    send_errors=errors, submitted_datagrams=submitted, verdict_requests=len(requests))
 
 
 def audit(records, console):

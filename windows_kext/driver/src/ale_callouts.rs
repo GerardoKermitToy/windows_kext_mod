@@ -925,7 +925,25 @@ fn ale_layer_auth(mut data: CalloutData, ale_data: AleLayerData) {
                 data.block_and_absorb();
             }
             Verdict::Block => {
-                data.action_block_hard();
+                if matches!(ale_data.packet_direction, Direction::Inbound) {
+                    // Own the rejection, just like packet-layer Block. Absorb
+                    // before cloning so TCP/IP cannot emit a second error.
+                    data.block_and_absorb();
+                    let result =
+                        create_packet_list(device, &mut data, &ale_data).and_then(|packet| {
+                            if let Some(packet) = packet {
+                                if let Some(info) = packet.inbound_network_info() {
+                                    device.reject_packet(Packet::Network(packet.net_buffer_list, info))?;
+                                }
+                            }
+                            Ok(())
+                        });
+                    if let Err(err) = result {
+                        crate::err!("failed to reject cached inbound ALE Block: {}", err);
+                    }
+                } else {
+                    data.action_block_hard();
+                }
             }
             Verdict::Drop => {
                 if let Direction::Outbound = ale_data.packet_direction {
@@ -1574,16 +1592,16 @@ pub(crate) unsafe extern "system" fn udp_flow_delete(
     device.udp_flow_cache.finish_callback();
 }
 
-pub(crate) fn end_tcp_connection(
+pub(crate) fn end_connection(
     device: &Device,
-    endpoint: crate::tcp_endpoint_cache::TcpEndpointConnection,
+    key: Key,
+    instance_id: u64,
     process_id: u64,
 ) {
-    let key = endpoint.key;
     if unlikely(key.is_ipv6()) {
         if let Some(conn) = device
             .connection_cache
-            .end_connection_instance_v6(key, endpoint.instance_id)
+            .end_connection_instance_v6(key, instance_id)
         {
             retire_pending_connections(device, core::slice::from_ref(&conn));
             emit_connection_end_v6(device, conn, process_id);
@@ -1593,7 +1611,7 @@ pub(crate) fn end_tcp_connection(
 
     if let Some(conn) = device
         .connection_cache
-        .end_connection_instance_v4(key, endpoint.instance_id)
+        .end_connection_instance_v4(key, instance_id)
     {
         retire_pending_connections(device, core::slice::from_ref(&conn));
         emit_connection_end_v4(device, conn, process_id);
@@ -1626,7 +1644,7 @@ fn close_tcp_endpoint(
         Ok(()) => {}
         Err(err) => {
             crate::err!("failed to pend TCP endpoint closure: {}", err);
-            end_tcp_connection(device, endpoint, process_id);
+            end_connection(device, endpoint.key, endpoint.instance_id, process_id);
         }
     }
     true
@@ -1833,7 +1851,7 @@ pub(crate) fn expire_unestablished_tcp_connections(device: &Device) {
             endpoint.instance_id,
             endpoint.key
         );
-        end_tcp_connection(device, endpoint, 0);
+        end_connection(device, endpoint.key, endpoint.instance_id, 0);
     }
 }
 
@@ -1857,7 +1875,7 @@ pub fn tcp_resource_release(data: CalloutData) {
         endpoint_cache.take_unestablished(endpoint_handle)
     };
     if let Some(endpoint) = endpoint {
-        end_tcp_connection(device, endpoint, data.get_process_id().unwrap_or(0));
+        end_connection(device, endpoint.key, endpoint.instance_id, data.get_process_id().unwrap_or(0));
     }
 }
 

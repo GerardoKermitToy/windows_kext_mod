@@ -417,6 +417,21 @@ fallback from the registry as before.
 `permanent-block`, and `permanent-drop`. Traffic redirection is not supported.
 Ports 53, 717, and 719 use the same exact-tuple lookup and filtering as other ports.
 
+Add `--verdict-packet-only` to apply the selected `--verdict` only at the IP packet
+layer (`layer=3`). Matching ALE requests (`layer=4`) receive one-shot `Accept`, not
+`PermanentAccept`, so later packets can request the selected verdict. The flag
+requires `--verdict` and can appear before or after it. Without this flag, verdict
+selection is unchanged.
+
+```powershell
+.\kext_client\build\kext_monitor.exe --duration 15 --verdict drop --verdict-packet-only --match 192.168.219.15:9999 .\windows_kext\portmaster-kext.sys
+```
+
+`--match` still limits the rule to the remote IP and optional port; unmatched
+requests keep receiving `PermanentAccept`. Display filters do not affect verdict
+selection. `--verdict-delay-ms` still applies to matching requests, including their
+ALE `Accept`; `--no-verdicts` disables all automatic answers.
+
 ## Connection metadata
 
 `ConnectionIpv4` uses `InfoType = 7`; `ConnectionIpv6` uses `InfoType = 8`.

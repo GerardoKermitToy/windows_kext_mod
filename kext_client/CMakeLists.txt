@@ -162,6 +162,15 @@ if(BUILD_TESTING)
     add_test(NAME app_interface_loopback_tests COMMAND app_interface_runtime --loopback-child)
     set_tests_properties(app_interface_loopback_tests PROPERTIES TIMEOUT 10)
 
+    # Packet-only rejection policy; explicit bounded runtime, never in CTest.
+    add_executable(packet_reject_runtime tests/packet_reject_runtime.cpp)
+    target_link_libraries(packet_reject_runtime PRIVATE pmkext)
+    if(MSVC)
+        target_link_options(packet_reject_runtime PRIVATE /ENTRY:wmainCRTStartup)
+    else()
+        target_link_options(packet_reject_runtime PRIVATE -municode)
+    endif()
+
     add_executable(udp_settings_tests tests/udp_settings_tests.cpp)
     target_link_libraries(udp_settings_tests PRIVATE pmkext)
     add_test(NAME udp_settings_tests COMMAND udp_settings_tests)

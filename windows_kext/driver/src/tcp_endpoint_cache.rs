@@ -407,6 +407,15 @@ impl TcpEndpointCache {
         Some(endpoint)
     }
 
+    /// Rolls back only this authorization generation, preserving reused handles.
+    pub fn dissociate(&mut self, endpoint_handle: u64, key: Key, instance_id: u64) {
+        if self.endpoints.get(&endpoint_handle).is_some_and(|record| {
+            record.endpoint.key == key && record.endpoint.instance_id == instance_id
+        }) {
+            self.take(endpoint_handle);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn get_entries_count(&self) -> usize {
         self.endpoints.len()
@@ -512,6 +521,23 @@ mod tests {
             }
             TcpEndpointHandles::One(_) => panic!("two handles should remain multiple"),
         }
+    }
+
+    #[test]
+    fn rollback_removes_exact_aliases_but_not_reused_handle() {
+        let mut cache = TcpEndpointCache::new();
+        let tuple = key();
+        assert!(cache.associate_instance(10, tuple, Some(20), 100));
+        assert!(cache.associate_instance(11, tuple, Some(20), 100));
+        cache.dissociate(10, tuple, 99);
+        cache.dissociate(10, Key { remote_port: 8443, ..tuple }, 100);
+        assert_eq!(cache.get_entries_count(), 2);
+        cache.dissociate(10, tuple, 100);
+        assert_eq!(cache.get_entries_count(), 0);
+        assert!(cache.lookup_is_consistent());
+        assert!(cache.associate_instance(10, tuple, Some(20), 200));
+        cache.dissociate(10, tuple, 100);
+        assert_eq!(cache.take(10).unwrap().instance_id, 200);
     }
 
     #[test]

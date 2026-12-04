@@ -418,6 +418,21 @@ impl NetBufferList {
         }
     }
 
+    /// Owns newly constructed packet bytes through asynchronous injection.
+    pub fn from_packet(mut packet: Vec<u8>, net_allocator: &NetworkAllocator) -> Result<Self, String> {
+        if packet.is_empty() {
+            return Err("can't wrap empty packet".to_string());
+        }
+        // SAFETY: Vec storage is nonpaged in the driver. Moving the Vec keeps
+        // its allocation stable; Drop frees the native NBL/MDL before the bytes.
+        let nbl = unsafe { net_allocator.wrap_packet_in_nbl(&mut packet)? };
+        Ok(Self {
+            nbl,
+            data: Some(packet),
+            advance_on_drop: None,
+        })
+    }
+
     pub fn clone(&self, net_allocator: &NetworkAllocator) -> Result<NetBufferList, String> {
         unsafe {
             let Some(nbl) = self.nbl.as_ref() else {

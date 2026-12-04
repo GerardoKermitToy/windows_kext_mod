@@ -41,6 +41,7 @@ mod loopback_icmpv6_policy;
 #[cfg(not(test))]
 mod packet_callouts;
 mod packet_metadata;
+mod packet_reject;
 #[cfg(not(test))]
 mod packet_util;
 mod port_table;

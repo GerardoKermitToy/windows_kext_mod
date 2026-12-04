@@ -374,11 +374,11 @@ impl Device {
     /// synchronously invoke our flow-delete callback, which needs that same lock.
     /// The native status and a missing/raced flow are deliberately ignored: this
     /// is a best-effort control command whose public operation always succeeds.
-    fn abort_udp_flow(&self, key: Key) {
+    fn abort_udp_flow(&self, key: Key, instance_id: Option<u64>) {
         if key.protocol != IpProtocol::Udp {
             return;
         }
-        let Some(flow_id) = self.udp_flow_cache.find_active_flow_id(&key) else {
+        let Some(flow_id) = self.udp_flow_cache.find_active_flow_id(&key, instance_id) else {
             return;
         };
         wdk::filter_engine::flow::abort(flow_id);
@@ -391,7 +391,7 @@ impl Device {
             local_port: command.local_port,
             remote_address: IpAddress::Ipv4(Ipv4Address::from_octets(command.remote_address)),
             remote_port: command.remote_port,
-        });
+        }, None);
     }
 
     pub(crate) fn abort_udp_flow_v6(&self, command: protocol::command::AbortUdpFlowV6) {
@@ -401,7 +401,7 @@ impl Device {
             local_port: command.local_port,
             remote_address: IpAddress::Ipv6(Ipv6Address::from_octets(command.remote_address)),
             remote_port: command.remote_port,
-        });
+        }, None);
     }
 
     /// Applies a user-space verdict to a saved packet.
@@ -694,6 +694,29 @@ impl Device {
                         }
                     }
 
+                    // Only a refused initial receive/accept has no native lifetime
+                    // left to close it. Reauthorization and packet verdicts keep theirs.
+                    let rollback_endpoint = match &packet {
+                        Packet::AleLayer(defer)
+                            if !defer.is_reauthorization()
+                                && matches!(action, crate::connection::Verdict::Drop
+                                    | crate::connection::Verdict::PermanentDrop
+                                    | crate::connection::Verdict::Block
+                                    | crate::connection::Verdict::PermanentBlock) =>
+                        {
+                            defer.packet_list().and_then(|packet| packet.inbound_endpoint())
+                        }
+                        _ => None,
+                    };
+                    let abort_udp_instance = connection_instance_id.filter(|_| {
+                        key.protocol == IpProtocol::Udp
+                            && matches!(action, crate::connection::Verdict::Drop
+                                | crate::connection::Verdict::PermanentDrop
+                                | crate::connection::Verdict::Block
+                                | crate::connection::Verdict::PermanentBlock)
+                            && matches!(&packet,
+                                Packet::Network(_, info) | Packet::NetworkBatch(_, info) if !info.inbound)
+                    });
                     match action {
                         crate::connection::Verdict::Accept
                         | crate::connection::Verdict::PermanentAccept => {
@@ -703,6 +726,11 @@ impl Device {
                                 dbg!("packet injected: {}", key);
                             }
                         }
+                        crate::connection::Verdict::Block => {
+                            if let Err(err) = self.reject_packet(packet) {
+                                err!("failed to reject packet: {}", err);
+                            }
+                        }
                         _ => {
                             // Complete ALE operations without injecting their
                             // packet clone. Packet-layer clones are discarded.
@@ -710,6 +738,24 @@ impl Device {
                                 err!("failed to inject packet: {}", err);
                             }
                         }
+                    }
+                    if let Some(instance_id) = abort_udp_instance {
+                        // WFP's flow-delete callback owns endpoint cleanup and END.
+                        self.abort_udp_flow(key, Some(instance_id));
+                    }
+                    if let (Some(endpoint_handle), Some(instance_id)) =
+                        (rollback_endpoint, connection_instance_id)
+                    {
+                        match key.protocol {
+                            IpProtocol::Tcp => self.tcp_endpoint_cache.write_lock()
+                                .dissociate(endpoint_handle, key, instance_id),
+                            IpProtocol::Udp => {
+                                self.udp_endpoint_cache.write_lock()
+                                    .dissociate(endpoint_handle, key, instance_id);
+                            }
+                            _ => {}
+                        }
+                        crate::ale_callouts::end_connection(self, key, instance_id, 0);
                     }
                 } else if issued_id {
                     #[cfg(feature = "perf-etw")]
@@ -1359,7 +1405,7 @@ impl Device {
     }
 
     fn complete_tcp_endpoint_closure(&self, closure: PendingTcpClosure) {
-        crate::ale_callouts::end_tcp_connection(self, closure.endpoint, closure.process_id);
+        crate::ale_callouts::end_connection(self, closure.endpoint.key, closure.endpoint.instance_id, closure.process_id);
         closure.classify.complete();
     }
 
@@ -1418,6 +1464,51 @@ impl Device {
             }
             self.finish_pending_request(id);
         }
+    }
+
+    /// Rejects packet-layer and inbound ALE Block decisions. Outbound ALE keeps
+    /// native authorization semantics; drops and lifecycle cleanup never enter
+    /// this path and therefore cannot accidentally emit a response.
+    pub(crate) fn reject_packet(&self, packet: Packet) -> Result<(), String> {
+        match packet {
+            Packet::Network(nbl, info) => self.reject_network_packet(nbl, info),
+            Packet::NetworkBatch(nbls, info) => {
+                for nbl in nbls {
+                    self.reject_network_packet(nbl, info)?;
+                }
+                Ok(())
+            }
+            Packet::AleLayer(defer) => {
+                let Some(info) = defer
+                    .packet_list()
+                    .and_then(|packet| packet.inbound_network_info())
+                else {
+                    return self.inject_verdict_packet(Packet::AleLayer(defer), true);
+                };
+                // Complete the denied operation with a null NBL before sending
+                // a response. Never replay the blocked original into TCP/IP or
+                // reset filters: this reply needs no new ALE authorization.
+                if let Some(packet) = defer.complete(false)? {
+                    self.reject_network_packet(packet.net_buffer_list, info)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn reject_network_packet(&self, nbl: NetBufferList, mut info: InjectInfo) -> Result<(), String> {
+        let original = nbl
+            .get_data()
+            .ok_or_else(|| String::from("missing rejected packet data"))?;
+        let Some(response) = crate::packet_reject::build_block_response(original, info.ipv6) else {
+            return Ok(());
+        };
+        let response = NetBufferList::from_packet(response, &self.network_allocator)?;
+        // Reply to the sender: an outbound rejected packet receives a local
+        // inbound error; an inbound rejected packet sends the error to the peer.
+        // Preserve the original compartment/interface and loopback routing.
+        info.inbound = !info.inbound;
+        self.injector.inject_net_buffer_list(response, info)
     }
 
     pub fn inject_packet(&self, packet: Packet, blocked: bool) -> Result<(), String> {

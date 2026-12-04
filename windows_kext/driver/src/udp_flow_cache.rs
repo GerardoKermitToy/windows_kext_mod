@@ -131,12 +131,13 @@ impl UdpFlowCache {
         true
     }
 
-    /// Returns the active WFP flow for one exact UDP tuple.
+    /// Returns the active WFP flow for one exact UDP tuple, optionally restricted
+    /// to the generation that issued a pending verdict.
     ///
     /// The lookup is deliberately limited to associations that WFP owns and that
     /// cleanup has not already claimed. The lock is released before the caller
     /// invokes `FwpsFlowAbort0`, because abort can synchronously enter flowDeleteFn.
-    pub fn find_active_flow_id(&self, key: &Key) -> Option<u64> {
+    pub fn find_active_flow_id(&self, key: &Key, instance_id: Option<u64>) -> Option<u64> {
         let _guard = self.lock.read_lock();
         let state = unsafe { &*self.state.get() };
         state
@@ -146,6 +147,7 @@ impl UdpFlowCache {
                 registration.associated
                     && !registration.removal_requested
                     && registration.flow_id != 0
+                    && instance_id.is_none_or(|id| registration.connection_instance_id == id)
                     && registration.key == *key
             })
             .map(|registration| registration.flow_id)
@@ -340,15 +342,34 @@ mod tests {
         let target = key(2_000);
         let registration = UdpFlowRegistration::new(22, 48, 7, 1_022, target);
         assert!(cache.register(100, registration));
-        assert_eq!(cache.find_active_flow_id(&target), None);
+        assert_eq!(cache.find_active_flow_id(&target, None), None);
 
         assert!(cache.mark_associated(100, 1_022));
-        assert_eq!(cache.find_active_flow_id(&target), Some(22));
-        assert_eq!(cache.find_active_flow_id(&key(2_001)), None);
+        assert_eq!(cache.find_active_flow_id(&target, None), Some(22));
+        assert_eq!(cache.find_active_flow_id(&key(2_001), None), None);
 
         let claimed = cache.claim_removal(100, 1_022).expect("flow removal claim");
         assert_eq!(claimed.flow_id, 22);
-        assert_eq!(cache.find_active_flow_id(&target), None);
+        assert_eq!(cache.find_active_flow_id(&target, None), None);
+    }
+
+    #[test]
+    fn verdict_lookup_cannot_abort_another_generation_of_the_same_tuple() {
+        let cache = UdpFlowCache::new();
+        let target = key(2_000);
+        assert!(cache.register(100, UdpFlowRegistration::new(22, 48, 7, 1_022, target)));
+        assert!(cache.mark_associated(100, 1_022));
+        assert!(cache.register(200, UdpFlowRegistration::new(23, 48, 7, 1_023, target)));
+        assert!(cache.mark_associated(200, 1_023));
+
+        assert_eq!(cache.find_active_flow_id(&target, Some(1_022)), Some(22));
+        assert_eq!(cache.find_active_flow_id(&target, Some(1_023)), Some(23));
+        assert_eq!(cache.find_active_flow_id(&target, Some(1_024)), None);
+        assert_eq!(cache.find_active_flow_id(&key(2_001), Some(1_023)), None);
+        assert!(cache.claim_removal(200, 1_023).is_some());
+        assert_eq!(cache.find_active_flow_id(&target, Some(1_023)), None);
+        // An older still-associated flow must never be used as a fallback.
+        assert_eq!(cache.find_active_flow_id(&target, None), Some(22));
     }
 
     #[test]
