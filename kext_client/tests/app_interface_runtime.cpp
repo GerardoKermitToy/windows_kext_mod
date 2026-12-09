@@ -31,8 +31,9 @@ struct DriverTestAccess {
     }
     static bool Raw(Driver& driver, const std::vector<uint8_t>& command, bool via_write,
                     std::string& error) {
+        const uint32_t code = command[0] == 15 ? 0x9c40e024 : command[0] == 16 ? 0x9c40e028 : 0x9c40e010;
         return via_write ? driver.SendCommand(command.data(), command.size(), error) :
-            driver.DeviceControl(0x9c40e010, nullptr, 0, error, command.data() + 1,
+            driver.DeviceControl(code, nullptr, 0, error, command.data() + 1,
                                  static_cast<uint32_t>(command.size() - 1));
     }
 };
@@ -101,7 +102,8 @@ struct PolicyInspector {
     ~PolicyInspector() { FwpmEngineClose0(engine); }
 
     Snapshot Inspect(const std::vector<uint8_t>& app_id, uint64_t expected_luid,
-                     int family, const SOCKADDR_INET* target = nullptr) {
+                     int family, const SOCKADDR_INET* target = nullptr,
+                     const SOCKADDR_INET* expected_source = nullptr) {
         FWPM_FILTER_ENUM_TEMPLATE0 query{};
         query.layerKey = family == AF_INET ? FWPM_LAYER_OUTBOUND_NETWORK_CONNECTION_POLICY_V4 :
                                             FWPM_LAYER_OUTBOUND_NETWORK_CONNECTION_POLICY_V6;
@@ -170,11 +172,27 @@ struct PolicyInspector {
                     continue;
                 }
                 const auto* settings = context->networkConnectionPolicy;
-                result.valid = result.valid && context->type == FWPM_NETWORK_CONNECTION_POLICY_CONTEXT &&
-                    settings && settings->numSettings == 1 &&
-                    settings->settings[0].type == FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE &&
-                    settings->settings[0].value.type == FWP_UINT64 && settings->settings[0].value.uint64 &&
-                    *settings->settings[0].value.uint64 == expected_luid;
+                bool setting_valid = context->type == FWPM_NETWORK_CONNECTION_POLICY_CONTEXT &&
+                    settings && settings->numSettings == 1;
+                if (setting_valid) {
+                    const auto& setting = settings->settings[0];
+                    if (expected_source) {
+                        setting_valid = setting.type == FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS;
+                        if (family == AF_INET) {
+                            setting_valid = setting_valid && setting.value.type == FWP_UINT32 &&
+                                setting.value.uint32 == expected_source->Ipv4.sin_addr.s_addr;
+                        } else {
+                            setting_valid = setting_valid && setting.value.type == FWP_BYTE_ARRAY16_TYPE &&
+                                setting.value.byteArray16 &&
+                                std::memcmp(setting.value.byteArray16, &expected_source->Ipv6.sin6_addr, 16) == 0;
+                        }
+                    } else {
+                        setting_valid = setting.type == FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE &&
+                            setting.value.type == FWP_UINT64 && setting.value.uint64 &&
+                            *setting.value.uint64 == expected_luid;
+                    }
+                }
+                result.valid = result.valid && setting_valid;
                 FwpmFreeMemory0(reinterpret_cast<void**>(&context));
             }
             FwpmFreeMemory0(reinterpret_cast<void**>(&filters));
@@ -193,11 +211,25 @@ struct PolicyInspector {
         }
     }
 
+    void ExpectSources(const std::vector<uint8_t>& app_id, const SOCKADDR_INET* v4,
+                       const SOCKADDR_INET* v6, const SOCKADDR_INET* target = nullptr, bool covered = false) {
+        for (int family : {AF_INET, AF_INET6}) {
+            const auto* source = family == AF_INET ? v4 : v6;
+            const auto result = Inspect(app_id, 0, family,
+                                        target && target->si_family == family ? target : nullptr, source);
+            Check(source ? result.matches > 0 : result.matches == 0,
+                  "source assignments exist only in requested families");
+            Check(result.valid, "source setting stores exact address and excludes loopback");
+            if (source && target && target->si_family == family)
+                Check(result.contains_target == covered, "source policy updates local destination exclusions");
+        }
+    }
+
     void ExpectAddress(const std::vector<uint8_t>& app_id, uint64_t luid,
-                       const SOCKADDR_INET& address, bool covered) {
+                       const SOCKADDR_INET& address, bool covered, const SOCKADDR_INET* source = nullptr) {
         const ULONGLONG deadline = GetTickCount64() + 5000;
         do {
-            const auto state = Inspect(app_id, luid, address.si_family, &address);
+            const auto state = Inspect(app_id, luid, address.si_family, &address, source);
             if (state.matches && state.valid && state.contains_target == covered) return;
             Sleep(20);
         } while (GetTickCount64() < deadline);
@@ -472,10 +504,76 @@ int RouteChild() {
     return connected == 0 || error == WSAEWOULDBLOCK ? 0 : 1;
 }
 
+// No bind()/IP_UNICAST_IF: the per-application connection policy alone must
+// select the requested address. Both probes exchange real traffic with a peer.
+int SourceChild(const wchar_t* expected_text) {
+    try {
+        WSADATA data{};
+        Check(WSAStartup(MAKEWORD(2, 2), &data) == 0, "source child Winsock");
+        IN_ADDR expected{};
+        Check(InetPtonW(AF_INET, expected_text, &expected) == 1, "expected IPv4 source");
+        for (bool udp : {false, true}) {
+            TestSocket handle(socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, udp ? IPPROTO_UDP : IPPROTO_TCP));
+            SocketCheck(handle.value != INVALID_SOCKET, "source probe socket");
+            sockaddr_in remote{};
+            remote.sin_family = AF_INET;
+            remote.sin_port = htons(udp ? 53 : 443);
+            InetPtonW(AF_INET, L"1.1.1.1", &remote.sin_addr);
+            u_long nonblocking = 1;
+            SocketCheck(ioctlsocket(handle.value, FIONBIO, &nonblocking) == 0, "source nonblocking");
+            const int connected = connect(handle.value, reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
+            SocketCheck(connected == 0 || WSAGetLastError() == WSAEWOULDBLOCK, "source connect");
+            if (!udp && connected != 0) {
+                fd_set ready, errors;
+                FD_ZERO(&ready);
+                FD_ZERO(&errors);
+                FD_SET(handle.value, &ready);
+                FD_SET(handle.value, &errors);
+                timeval wait{4, 0};
+                SocketCheck(select(0, nullptr, &ready, &errors, &wait) > 0, "source TCP handshake");
+                int error = 0, size = sizeof(error);
+                SocketCheck(getsockopt(handle.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) == 0,
+                            "source TCP SO_ERROR");
+                if (error != 0) throw std::runtime_error("source TCP connect: WSA error " + std::to_string(error));
+            }
+            if (udp) {
+                // Standard A query for the reserved example.com domain.
+                const unsigned char query[] = {0x70,0x6d,1,0,0,1,0,0,0,0,0,0,
+                    7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
+                SocketCheck(send(handle.value, reinterpret_cast<const char*>(query), sizeof(query), 0) == sizeof(query),
+                            "source UDP DNS send");
+                fd_set ready;
+                FD_ZERO(&ready);
+                FD_SET(handle.value, &ready);
+                timeval wait{4, 0};
+                SocketCheck(select(0, &ready, nullptr, nullptr, &wait) > 0, "source UDP DNS response");
+                unsigned char response[1500]{};
+                const int length = recv(handle.value, reinterpret_cast<char*>(response), sizeof(response), 0);
+                Check(length >= 12 && response[0] == query[0] && response[1] == query[1] && (response[2] & 0x80),
+                      "source UDP response matches query");
+            }
+            sockaddr_in local{};
+            int size = sizeof(local);
+            SocketCheck(getsockname(handle.value, reinterpret_cast<sockaddr*>(&local), &size) == 0, "source getsockname");
+            char source[INET_ADDRSTRLEN]{};
+            InetNtopA(AF_INET, &local.sin_addr, source, sizeof(source));
+            std::printf("%s peer=1.1.1.1:%u source=%s connected/replied\n", udp ? "UDP" : "TCP",
+                        ntohs(remote.sin_port), source);
+            Check(local.sin_addr.s_addr == expected.s_addr, "native socket uses requested source without bind");
+        }
+        WSACleanup();
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL source probe: %s\n", error.what());
+        return 1;
+    }
+}
+
 struct Runtime {
     pmkext::Driver driver;
     std::thread reader;
     std::atomic<bool> verdict_failed{false};
+    std::atomic<bool> log_failed{false};
     ~Runtime() {
         driver.Stop();
         if (reader.joinable()) reader.join();
@@ -502,9 +600,15 @@ struct Runtime {
                 if (!driver.SendVerdict(connection.id, pmkext::Verdict::PermanentAccept, error))
                     verdict_failed.store(true);
             };
-            handlers.on_warning = [](const std::string& warning) { std::printf("protocol warning: %s\n", warning.c_str()); };
-            handlers.on_log = [](const pmkext::LogLine& log) {
-                if (log.severity >= pmkext::Severity::Warning) std::printf("driver log: %s\n", log.message.c_str());
+            handlers.on_warning = [this](const std::string& warning) {
+                log_failed.store(true);
+                std::printf("protocol warning: %s\n", warning.c_str());
+            };
+            handlers.on_log = [this](const pmkext::LogLine& log) {
+                if (log.severity >= pmkext::Severity::Warning) {
+                    log_failed.store(true);
+                    std::printf("driver log: %s\n", log.message.c_str());
+                }
             };
             handlers.on_poll = [this, deadline] {
                 std::string error;
@@ -515,9 +619,133 @@ struct Runtime {
         });
     }
 };
+
+int SourcePolicies(const wchar_t* driver_path, const wchar_t* source_text, ULONGLONG deadline) {
+    TestApp app;
+    PolicyInspector inspector;
+    Runtime runtime;
+    SOCKADDR_INET source4{}, source6{};
+    source4.si_family = AF_INET;
+    source6.si_family = AF_INET6;
+    Check(InetPtonW(AF_INET, source_text, &source4.Ipv4.sin_addr) == 1, "source IPv4 literal");
+    NET_LUID source_luid{};
+    MIB_UNICASTIPADDRESS_TABLE* locals = nullptr;
+    Check(GetUnicastIpAddressTable(AF_UNSPEC, &locals) == NO_ERROR, "source address inventory");
+    bool have6 = false;
+    for (ULONG i = 0; i < locals->NumEntries; ++i) {
+        const auto& row = locals->Table[i];
+        if (row.Address.si_family == AF_INET && row.Address.Ipv4.sin_addr.s_addr == source4.Ipv4.sin_addr.s_addr)
+            source_luid = row.InterfaceLuid;
+        if (!have6 && row.Address.si_family == AF_INET6 && row.DadState == IpDadStatePreferred &&
+            !IN6_IS_ADDR_LINKLOCAL(&row.Address.Ipv6.sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&row.Address.Ipv6.sin6_addr)) {
+            source6 = row.Address;
+            have6 = true;
+        }
+    }
+    FreeMibTable(locals);
+    Check(source_luid.Value != 0 && have6, "runtime needs requested local IPv4 and one local non-link-local IPv6");
+    const auto* v4 = reinterpret_cast<const uint8_t*>(&source4.Ipv4.sin_addr);
+    const auto* v6 = reinterpret_cast<const uint8_t*>(&source6.Ipv6.sin6_addr);
+    const uint8_t zero4[4]{}, zero6[16]{};
+    std::string error;
+    if (!runtime.driver.Install(driver_path, error) || !runtime.driver.Open(error)) throw std::runtime_error(error);
+    auto set4 = [&](const uint8_t* address, bool write) {
+        if (!runtime.driver.SetAppSourceV4(app.path, address, error, write)) throw std::runtime_error(error);
+    };
+    auto set6 = [&](const uint8_t* address, bool write) {
+        if (!runtime.driver.SetAppSourceV6(app.path, address, error, write)) throw std::runtime_error(error);
+    };
+    auto set_interface = [&](uint64_t luid, bool write) {
+        if (!runtime.driver.SetAppInterface(app.path, luid, error, write)) throw std::runtime_error(error);
+        inspector.Expect(app.app_id, luid);
+    };
+    set4(v4, false);
+    set6(v6, true);
+    inspector.ExpectSources(app.app_id, &source4, &source6);
+    pmkext::DriverTestAccess::CloseOwnerWithoutShutdown(runtime.driver);
+    inspector.Expect(app.app_id, 0);
+    if (!runtime.driver.Open(error)) throw std::runtime_error(error);
+    runtime.StartReader(deadline);
+    const DWORD baseline = ChildSource(app.path);
+    Check(baseline != 0 && baseline != source4.Ipv4.sin_addr.s_addr, "source test needs non-default IPv4");
+    SOCKADDR_INET destination{}, automatic{};
+    destination.si_family = AF_INET;
+    InetPtonW(AF_INET, L"1.1.1.1", &destination.Ipv4.sin_addr);
+    MIB_IPFORWARD_ROW2 route{};
+    Check(GetBestRoute2(nullptr, 0, nullptr, &destination, 0, &route, &automatic) == NO_ERROR, "baseline interface");
+    for (bool write : {false, true}) {
+        set_interface(source_luid.Value, !write);
+        set4(v4, write);
+        inspector.ExpectSources(app.app_id, &source4, nullptr);
+        Check(ChildSource(app.path) == source4.Ipv4.sin_addr.s_addr, "source IPv4 selects actual non-default address");
+        Check(ChildSource(app.original) == baseline, "other application keeps its default source");
+        set6(v6, write);
+        inspector.ExpectSources(app.app_id, &source4, &source6);
+        set6(v6, write); // Idempotent update retains both families.
+        inspector.ExpectSources(app.app_id, &source4, &source6);
+        CheckLoopback(app.path);
+        set4(zero4, write);
+        inspector.ExpectSources(app.app_id, nullptr, &source6);
+        Check(ChildSource(app.path) == baseline, "zero IPv4 restores default while retaining IPv6");
+        set4(v4, write);
+        set6(zero6, write);
+        inspector.ExpectSources(app.app_id, &source4, nullptr);
+        set6(v6, write);
+        set_interface(route.InterfaceLuid.Value, write);
+        Check(ChildSource(app.path) == baseline, "interface policy replaces both source policies");
+        set6(v6, write);
+        inspector.ExpectSources(app.app_id, nullptr, &source6);
+        set4(v4, write);
+        inspector.ExpectSources(app.app_id, &source4, &source6);
+        set_interface(0, write);
+        set_interface(source_luid.Value, write);
+        set4(zero4, write);
+        inspector.Expect(app.app_id, 0);
+        set_interface(source_luid.Value, write);
+        set6(zero6, write);
+        inspector.Expect(app.app_id, 0);
+        set4(v4, write);
+        set6(v6, write);
+        const std::wstring child_mode = std::wstring(L"--source-child ") + source_text;
+        Check(RunChild(app.path, child_mode.c_str(), 11000).exit_code == 0, "TCP/UDP traffic uses configured IPv4");
+        std::printf("PASS: %s source pair, per-family zero, interface replacement, path isolation and TCP/UDP\n",
+                    write ? "WriteFile" : "IOCTL");
+    }
+    NET_LUID loopback{};
+    Check(ConvertInterfaceIndexToLuid(1, &loopback) == NO_ERROR, "loopback LUID");
+    TemporaryAddress alias(loopback, L"198.18.254.36", AF_INET);
+    inspector.ExpectAddress(app.app_id, 0, alias.row.Address, true, &source4);
+    alias.Add();
+    inspector.ExpectAddress(app.app_id, 0, alias.row.Address, false, &source4);
+    inspector.ExpectSources(app.app_id, &source4, &source6);
+    alias.Remove();
+    inspector.ExpectAddress(app.app_id, 0, alias.row.Address, true, &source4);
+    for (uint8_t command : {uint8_t{15}, uint8_t{16}}) {
+        const size_t address_size = command == 15 ? 4 : 16;
+        std::vector<uint8_t> malformed(1 + address_size + 4, 0);
+        malformed[0] = command;
+        malformed[1 + address_size] = 1; // Invalid odd app-ID length.
+        for (bool write : {false, true})
+            Check(!pmkext::DriverTestAccess::Raw(runtime.driver, malformed, write, error),
+                  "malformed source command fails through both transports");
+    }
+    inspector.ExpectSources(app.app_id, &source4, &source6);
+    runtime.driver.Stop();
+    runtime.reader.join();
+    inspector.Expect(app.app_id, 0);
+    for (bool write : {false, true}) {
+        Check(!runtime.driver.SetAppSourceV4(app.path, v4, error, write), "shutdown rejects source v4 recreation");
+        Check(!runtime.driver.SetAppSourceV6(app.path, v6, error, write), "shutdown rejects source v6 recreation");
+    }
+    Check(!runtime.verdict_failed.load() && !runtime.log_failed.load() && GetTickCount64() < deadline,
+          "bounded source test verdict/log/lifecycle");
+    std::printf("PASS: source policy address-refresh, malformed commands, handle cleanup and shutdown\n");
+    return 0;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wcscmp(argv[1], L"--source-child") == 0) return SourceChild(argv[2]);
     if (argc == 2 && std::wcscmp(argv[1], L"--route-child") == 0) return RouteChild();
     if (argc == 2 && std::wcscmp(argv[1], L"--loopback-child") == 0) return LoopbackChild();
     if (argc == 4 && std::wcscmp(argv[1], L"--local-child") == 0) {
@@ -526,12 +754,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     if ((argc != 4 && argc != 6) || std::wcscmp(argv[1], L"--duration") != 0 ||
         (std::wcscmp(argv[2], L"30") != 0 && std::wcscmp(argv[2], L"60") != 0) ||
-        (argc == 6 && std::wcscmp(argv[4], L"--interface-address") != 0)) {
-        std::fprintf(stderr, "Usage: app_interface_runtime.exe --duration 30|60 absolute-driver.sys [--interface-address IPv4]\n");
+        (argc == 6 && std::wcscmp(argv[4], L"--interface-address") != 0 &&
+         std::wcscmp(argv[4], L"--source-address") != 0)) {
+        std::fprintf(stderr, "Usage: app_interface_runtime.exe --duration 30|60 absolute-driver.sys [--interface-address IPv4 | --source-address IPv4]\n");
         return 2;
     }
     try {
         const ULONGLONG deadline = GetTickCount64() + (std::wcscmp(argv[2], L"60") == 0 ? 60000 : 30000);
+        if (argc == 6 && std::wcscmp(argv[4], L"--source-address") == 0)
+            return SourcePolicies(argv[3], argv[5], deadline);
         TestApp app;
         PolicyInspector inspector;
         Runtime runtime;

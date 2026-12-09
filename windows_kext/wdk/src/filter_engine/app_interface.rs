@@ -1,5 +1,5 @@
-//! Session-owned WFP interface policies. Only the passive command path touches
-//! this state; WFP's built-in callout applies policies without a driver lookup.
+//! Session-owned WFP interface/source-address policies. Only the passive command
+//! path touches this state; WFP applies policies without a driver-side lookup.
 
 use alloc::vec::Vec;
 use core::{mem, ptr};
@@ -9,7 +9,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             HANDLE, NTSTATUS, STATUS_DEVICE_NOT_READY, STATUS_INSUFFICIENT_RESOURCES,
-            STATUS_INVALID_HANDLE,
+            STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
         },
         NetworkManagement::WindowsFilteringPlatform::{
             FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_FILTER_CONDITION0,
@@ -18,7 +18,8 @@ use windows_sys::{
             FWPM_SESSION_FLAG_DYNAMIC, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB,
             FWP_BYTE_BLOB_TYPE, FWP_IP_VERSION, FWP_IP_VERSION_V4, FWP_IP_VERSION_V6,
             FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE,
-            FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT32, FWP_UINT64,
+            FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT32,
+            FWP_UINT64,
         },
         System::Rpc::RPC_C_AUTHN_WINNT,
     },
@@ -36,10 +37,48 @@ use windows_sys::Wdk::System::SystemServices::RtlDowncaseUnicodeChar;
 
 use super::address_ranges::{AddressRange, AddressRanges};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteSetting {
+    Interface(u64),
+    SourceV4(u32),
+    SourceV6([u8; 16]),
+}
+
+#[derive(Clone, Copy)]
+enum PolicyUpdate {
+    Interface(u64),
+    SourceV4([u8; 4]),
+    SourceV6([u8; 16]),
+}
+
+impl PolicyUpdate {
+    fn apply(self, current: [Option<RouteSetting>; 2]) -> [Option<RouteSetting>; 2] {
+        match self {
+            Self::Interface(luid) => {
+                if luid == 0 {
+                    [None; 2]
+                } else {
+                    [Some(RouteSetting::Interface(luid)); 2]
+                }
+            }
+            Self::SourceV4(address) => [
+                // Unlike IPv4 filter conditions, SOURCE_ADDRESS consumes the
+                // UINT32's bytes in network order (same representation as IN_ADDR).
+                (address != [0; 4]).then_some(RouteSetting::SourceV4(u32::from_ne_bytes(address))),
+                current[1].filter(|setting| matches!(setting, RouteSetting::SourceV6(_))),
+            ],
+            Self::SourceV6(address) => [
+                current[0].filter(|setting| matches!(setting, RouteSetting::SourceV4(_))),
+                (address != [0; 16]).then_some(RouteSetting::SourceV6(address)),
+            ],
+        }
+    }
+}
+
 struct AppPolicy {
     app_id: Vec<u8>,
-    luid: u64,
-    // One key per disjoint permitted destination interval in each family.
+    settings: [Option<RouteSetting>; 2],
+    // One key per disjoint permitted destination interval in each enabled family.
     keys: [Vec<GUID>; 2],
 }
 
@@ -94,76 +133,99 @@ impl AppInterfacePolicies {
         Ok(())
     }
 
-    /// `app_id` is the validated canonical UTF-16LE WFP app ID. LUID zero
-    /// removes the policy. All intervals and both families change atomically.
+    /// LUID zero removes all app assignments. An interface replaces both sources.
     pub fn set(&mut self, app_id: &[u8], luid: u64) -> Result<(), NTSTATUS> {
+        self.set_policy(app_id, PolicyUpdate::Interface(luid))
+    }
+
+    pub fn set_source_v4(&mut self, app_id: &[u8], address: [u8; 4]) -> Result<(), NTSTATUS> {
+        if (224..=239).contains(&address[0]) || address == [255; 4] {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        self.set_policy(app_id, PolicyUpdate::SourceV4(address))
+    }
+
+    pub fn set_source_v6(&mut self, app_id: &[u8], address: [u8; 16]) -> Result<(), NTSTATUS> {
+        if address[0] == 0xff || (address[..10] == [0; 10] && address[10..12] == [0xff; 2]) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        self.set_policy(app_id, PolicyUpdate::SourceV6(address))
+    }
+
+    /// Each command replaces only changed families, including removal of an old
+    /// interface assignment. Failed WFP updates leave both bookkeeping and WFP
+    /// state unchanged; no fallible allocation follows a successful commit.
+    fn set_policy(&mut self, app_id: &[u8], update: PolicyUpdate) -> Result<(), NTSTATUS> {
         let app_id = downcase_app_id(app_id)?;
         let existing = self
             .policies
             .iter()
             .position(|policy| policy.app_id == app_id);
-        if let Some(index) = existing {
-            if self.policies[index].luid == luid {
-                return Ok(());
-            }
-        } else if luid == 0 {
+        let previous = existing.map_or([None; 2], |i| self.policies[i].settings);
+        let settings = update.apply(previous);
+        if settings == previous {
             return Ok(());
         }
         let addresses = self.addresses.as_ref().ok_or(STATUS_DEVICE_NOT_READY)?;
-        let new_policy = if existing.is_none() {
+        let lengths = [addresses.ipv4.len(), addresses.ipv6.len()];
+        let mut replacement = [None, None];
+        for family in 0..2 {
+            if settings[family] != previous[family] {
+                let old = existing.map_or(&[][..], |i| self.policies[i].keys[family].as_slice());
+                let count = if settings[family].is_some() {
+                    lengths[family]
+                } else {
+                    0
+                };
+                replacement[family] = Some(make_keys(old, count)?);
+            }
+        }
+        if existing.is_none() {
             self.policies
                 .try_reserve(1)
                 .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-            Some(AppPolicy {
-                app_id,
-                luid,
-                keys: [
-                    make_keys(&[], addresses.ipv4.len())?,
-                    make_keys(&[], addresses.ipv6.len())?,
-                ],
-            })
-        } else {
-            None
-        };
+        }
 
         self.open()?;
         let transaction = PolicyTransaction::begin(self.handle)?;
-        if let Some(index) = existing {
-            delete_keys(self.handle, &self.policies[index].keys[0])?;
-            delete_keys(self.handle, &self.policies[index].keys[1])?;
-        }
-        if luid != 0 {
-            let policy = existing
-                .map(|i| &self.policies[i])
-                .unwrap_or_else(|| new_policy.as_ref().unwrap());
-            let addresses = self.addresses.as_ref().unwrap();
-            add_ranges(
-                self.handle,
-                policy,
-                luid,
-                0,
-                &policy.keys[0],
-                &addresses.ipv4,
-            )?;
-            add_ranges(
-                self.handle,
-                policy,
-                luid,
-                1,
-                &policy.keys[1],
-                &addresses.ipv6,
-            )?;
+        for family in 0..2 {
+            if let Some(keys) = &replacement[family] {
+                if let Some(index) = existing {
+                    delete_keys(self.handle, &self.policies[index].keys[family])?;
+                }
+                if let Some(setting) = settings[family] {
+                    let addresses = self.addresses.as_ref().unwrap();
+                    let ranges = if family == 0 {
+                        &addresses.ipv4
+                    } else {
+                        &addresses.ipv6
+                    };
+                    add_ranges(self.handle, &app_id, setting, family, keys, ranges)?;
+                }
+            }
         }
         transaction.commit()?;
 
         if let Some(index) = existing {
-            if luid == 0 {
+            if settings == [None; 2] {
                 self.policies.swap_remove(index);
             } else {
-                self.policies[index].luid = luid;
+                self.policies[index].settings = settings;
+                for (family, keys) in replacement.into_iter().enumerate() {
+                    if let Some(keys) = keys {
+                        self.policies[index].keys[family] = keys;
+                    }
+                }
             }
         } else {
-            self.policies.push(new_policy.unwrap());
+            self.policies.push(AppPolicy {
+                app_id,
+                settings,
+                keys: [
+                    replacement[0].take().unwrap_or_default(),
+                    replacement[1].take().unwrap_or_default(),
+                ],
+            });
         }
         Ok(())
     }
@@ -195,12 +257,12 @@ impl AppInterfacePolicies {
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         for policy in &self.policies {
             replacement.push([
-                if changed[0] {
+                if changed[0] && policy.settings[0].is_some() {
                     Some(make_keys(&policy.keys[0], lengths[0])?)
                 } else {
                     None
                 },
-                if changed[1] {
+                if changed[1] && policy.settings[1].is_some() {
                     Some(make_keys(&policy.keys[1], lengths[1])?)
                 } else {
                     None
@@ -217,7 +279,14 @@ impl AppInterfacePolicies {
                     } else {
                         &addresses.ipv6
                     };
-                    add_ranges(self.handle, policy, policy.luid, family, keys, ranges)?;
+                    add_ranges(
+                        self.handle,
+                        &policy.app_id,
+                        policy.settings[family].unwrap(),
+                        family,
+                        keys,
+                        ranges,
+                    )?;
                 }
             }
         }
@@ -279,12 +348,45 @@ fn downcase_app_id(app_id: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
 
 #[cfg(test)]
 mod tests {
-    use super::{downcase_app_id, policy_conditions};
+    use super::{downcase_app_id, policy_conditions, PolicyUpdate, RouteSetting};
     use alloc::{string::String, vec, vec::Vec};
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_BYTE_BLOB,
         FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE,
     };
+
+    #[test]
+    fn source_assignments_coexist_and_zero_removes_only_its_family() {
+        let v4 = [10, 135, 94, 5];
+        let mut v6 = [0; 16];
+        v6[0..4].copy_from_slice(&[0x20, 1, 0x0d, 0xb8]);
+        v6[15] = 5;
+        let first = PolicyUpdate::SourceV4(v4).apply([None; 2]);
+        assert_eq!(first, [Some(RouteSetting::SourceV4(u32::from_ne_bytes(v4))), None]);
+        let Some(RouteSetting::SourceV4(value)) = first[0] else { panic!("missing IPv4 setting") };
+        assert_eq!(value.to_ne_bytes(), v4);
+        let both = PolicyUpdate::SourceV6(v6).apply(first);
+        assert_eq!(both, [first[0], Some(RouteSetting::SourceV6(v6))]);
+        assert_eq!(PolicyUpdate::SourceV4([0; 4]).apply(both), [None, both[1]]);
+        assert_eq!(PolicyUpdate::SourceV6([0; 16]).apply(both), [both[0], None]);
+        assert_eq!(PolicyUpdate::SourceV6(v6).apply(both), both);
+    }
+
+    #[test]
+    fn interface_and_sources_are_mutually_exclusive_even_for_zero_updates() {
+        let interface = PolicyUpdate::Interface(42).apply([None; 2]);
+        assert_eq!(interface, [Some(RouteSetting::Interface(42)); 2]);
+        let v4 = PolicyUpdate::SourceV4([10, 135, 94, 5]).apply(interface);
+        assert_eq!(v4[1], None);
+        let v6 = PolicyUpdate::SourceV6([1; 16]).apply(interface);
+        assert_eq!(v6[0], None);
+        for state in [v4, v6, [v4[0], v6[1]]] {
+            assert_eq!(PolicyUpdate::Interface(42).apply(state), interface);
+            assert_eq!(PolicyUpdate::Interface(0).apply(state), [None; 2]);
+        }
+        assert_eq!(PolicyUpdate::SourceV4([0; 4]).apply(interface), [None; 2]);
+        assert_eq!(PolicyUpdate::SourceV6([0; 16]).apply(interface), [None; 2]);
+    }
 
     #[test]
     fn policy_matches_app_and_one_destination_interval() {
@@ -409,8 +511,8 @@ fn delete_keys(handle: HANDLE, keys: &[GUID]) -> Result<(), NTSTATUS> {
 
 fn add_ranges(
     handle: HANDLE,
-    policy: &AppPolicy,
-    luid: u64,
+    app_id: &[u8],
+    setting: RouteSetting,
     family: usize,
     keys: &[GUID],
     ranges: &[AddressRange],
@@ -422,7 +524,7 @@ fn add_ranges(
         FWP_IP_VERSION_V6
     };
     for (key, range) in keys.iter().zip(ranges) {
-        add_policy(handle, key, version, &policy.app_id, luid, *range)?;
+        add_policy(handle, key, version, app_id, setting, *range)?;
     }
     Ok(())
 }
@@ -448,7 +550,7 @@ fn add_policy(
     key: &GUID,
     version: FWP_IP_VERSION,
     app_id: &[u8],
-    mut luid: u64,
+    route: RouteSetting,
     interval: AddressRange,
 ) -> Result<(), NTSTATUS> {
     let mut blob = FWP_BYTE_BLOB {
@@ -474,10 +576,36 @@ fn add_policy(
         range.valueHigh.Anonymous.byteArray16 = &mut high6;
     }
     let conditions = policy_conditions(&mut blob, &mut range);
+    let mut luid = if let RouteSetting::Interface(luid) = route {
+        luid
+    } else {
+        0
+    };
+    let mut source6 = FWP_BYTE_ARRAY16 {
+        byteArray16: if let RouteSetting::SourceV6(address) = route {
+            address
+        } else {
+            [0; 16]
+        },
+    };
     let mut setting: FWPM_NETWORK_CONNECTION_POLICY_SETTING0 = unsafe { mem::zeroed() };
-    setting.r#type = FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
-    setting.value.r#type = FWP_UINT64;
-    setting.value.Anonymous.uint64 = &mut luid;
+    match route {
+        RouteSetting::Interface(_) => {
+            setting.r#type = FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
+            setting.value.r#type = FWP_UINT64;
+            setting.value.Anonymous.uint64 = &mut luid;
+        }
+        RouteSetting::SourceV4(address) => {
+            setting.r#type = FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS;
+            setting.value.r#type = FWP_UINT32;
+            setting.value.Anonymous.uint32 = address;
+        }
+        RouteSetting::SourceV6(_) => {
+            setting.r#type = FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS;
+            setting.value.r#type = FWP_BYTE_ARRAY16_TYPE;
+            setting.value.Anonymous.byteArray16 = &mut source6;
+        }
+    }
     let mut settings = FWPM_NETWORK_CONNECTION_POLICY_SETTINGS0 {
         numSettings: 1,
         settings: &mut setting,
@@ -485,7 +613,7 @@ fn add_policy(
     let mut context: FWPM_PROVIDER_CONTEXT3 = unsafe { mem::zeroed() };
     context.providerContextKey = *key;
     let mut name = [0u16; 32];
-    for (dest, source) in name.iter_mut().zip(b"Portmaster app interface") {
+    for (dest, source) in name.iter_mut().zip(b"Portmaster app routing") {
         *dest = *source as u16;
     }
     context.displayData.name = name.as_mut_ptr();

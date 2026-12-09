@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -48,6 +49,8 @@ enum class CommandType : uint8_t {
     SetInboundUdpPidFallback = 12,
     AbortUdpFlowV4        = 13,
     AbortUdpFlowV6        = 14,
+    SetAppSourceV4        = 15,
+    SetAppSourceV6        = 16,
 };
 
 // Verdict, from driver/src/connection.rs:22
@@ -260,6 +263,22 @@ public:
     bool SetAppInterface(const std::wstring& path, uint64_t luid, std::string& error,
                          bool via_write = false);
 
+    // Selects a local source address for new IPv4 connections from every instance
+    // of the executable at path. source_ip is four raw network-order bytes; an
+    // all-zero address removes only the IPv4 source assignment. Every source
+    // command also removes an interface assignment, while an interface command
+    // removes both source-family assignments. IPv4 and IPv6 source assignments
+    // otherwise coexist. IOCTL 0x9c40e024 by default; via_write selects command 15.
+    // A null source_ip is rejected without dereferencing it.
+    bool SetAppSourceV4(const std::wstring& path, const uint8_t source_ip[4],
+                        std::string& error, bool via_write = false);
+
+    // As SetAppSourceV4 for a 16-byte IPv6 source address. An all-zero address
+    // removes only the IPv6 source assignment. IOCTL 0x9c40e028 by default;
+    // via_write selects command 16. A null source_ip is rejected.
+    bool SetAppSourceV6(const std::wstring& path, const uint8_t source_ip[16],
+                        std::string& error, bool via_write = false);
+
     // Runtime UDP settings. Both take exactly one byte (0/1); via_write selects
     // the equivalent two-byte command instead of METHOD_BUFFERED IOCTL.
     // Global until driver unload or another setter; does not update the registry,
@@ -299,8 +318,16 @@ public:
 private:
     friend struct DriverTestAccess;
 
+    static bool BuildAppPolicyCommand(const std::wstring& path, CommandType type,
+                                      const uint8_t* fixed_header, size_t fixed_header_size,
+                                      std::vector<uint8_t>& command, std::string& error);
+    // Kept as a narrow wrapper for existing callers and offline wire tests.
     static bool BuildAppInterfaceCommand(const std::wstring& path, uint64_t luid,
                                          std::vector<uint8_t>& command, std::string& error);
+    static bool BuildAppSourceV4Command(const std::wstring& path, const uint8_t source_ip[4],
+                                        std::vector<uint8_t>& command, std::string& error);
+    static bool BuildAppSourceV6Command(const std::wstring& path, const uint8_t source_ip[16],
+                                        std::vector<uint8_t>& command, std::string& error);
     bool SendCommand(const uint8_t* data, size_t len, std::string& error);
     bool DeviceControl(uint32_t code, uint8_t* out, uint32_t out_len, std::string& error,
                        const uint8_t* input = nullptr, uint32_t input_len = 0);

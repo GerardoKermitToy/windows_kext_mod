@@ -8,6 +8,7 @@ use core::{
 };
 use likely_stable::{likely, unlikely};
 use num_traits::FromPrimitive;
+use protocol::command::CommandType;
 use wdk::irp_helpers::{
     CleanupRequest, CloseRequest, CreateRequest, DeviceControlRequest, ReadRequest, WriteRequest,
 };
@@ -336,7 +337,7 @@ pub(crate) fn restart_process_monitor(device: &device::Device) -> Result<(), NTS
 
 /// Serialize policy changes with handle cleanup and shutdown. A late command
 /// cannot recreate the policies of a session whose owner has already left.
-pub(crate) fn set_app_interface(device: &device::Device, file_object: *mut core::ffi::c_void, payload: &[u8]) -> Result<(), NTSTATUS> {
+pub(crate) fn set_app_policy(device: &device::Device, file_object: *mut core::ffi::c_void, command: CommandType, payload: &[u8]) -> Result<(), NTSTATUS> {
     let _session_guard = DISPATCH_GATE.acquire_session();
     if DISPATCH_GATE.is_unloading()
         || DISPATCH_GATE.session_shutdown.load(Ordering::Acquire)
@@ -345,7 +346,7 @@ pub(crate) fn set_app_interface(device: &device::Device, file_object: *mut core:
     {
         return Err(STATUS_DEVICE_NOT_READY);
     }
-    device.set_app_interface(payload)
+    device.set_app_policy(command, payload)
 }
 
 /// Serializes permanent shutdown with CREATE and explicit process requests, so
@@ -855,8 +856,13 @@ unsafe extern "system" fn device_control(
     };
 
     match control_code {
-        ControlCode::SetAppInterface => {
-            if let Err(status) = set_app_interface(device, control_request.get_file_object(), control_request.get_input_buffer()) {
+        ControlCode::SetAppInterface | ControlCode::SetAppSourceV4 | ControlCode::SetAppSourceV6 => {
+            let command = match control_code {
+                ControlCode::SetAppInterface => CommandType::SetAppInterface,
+                ControlCode::SetAppSourceV4 => CommandType::SetAppSourceV4,
+                _ => CommandType::SetAppSourceV6,
+            };
+            if let Err(status) = set_app_policy(device, control_request.get_file_object(), command, control_request.get_input_buffer()) {
                 return control_request.fail(status);
             }
         }

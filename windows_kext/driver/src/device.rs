@@ -287,13 +287,23 @@ impl Device {
             .update_addresses(addresses)
     }
 
-    pub(crate) fn set_app_interface(&self, payload: &[u8]) -> Result<(), NTSTATUS> {
-        let command =
-            protocol::command::parse_set_app_interface(payload).ok_or(STATUS_INVALID_PARAMETER)?;
-        self.app_interfaces
-            .lock()
-            .map_err(|_| STATUS_INVALID_DEVICE_STATE)?
-            .set(command.app_id, command.luid)
+    pub(crate) fn set_app_policy(&self, command: CommandType, payload: &[u8]) -> Result<(), NTSTATUS> {
+        let mut policies = self.app_interfaces.lock().map_err(|_| STATUS_INVALID_DEVICE_STATE)?;
+        match command {
+            CommandType::SetAppInterface => {
+                let command = protocol::command::parse_set_app_interface(payload).ok_or(STATUS_INVALID_PARAMETER)?;
+                policies.set(command.app_id, command.luid)
+            }
+            CommandType::SetAppSourceV4 => {
+                let command = protocol::command::parse_set_app_source_v4(payload).ok_or(STATUS_INVALID_PARAMETER)?;
+                policies.set_source_v4(command.app_id, command.source_address)
+            }
+            CommandType::SetAppSourceV6 => {
+                let command = protocol::command::parse_set_app_source_v6(payload).ok_or(STATUS_INVALID_PARAMETER)?;
+                policies.set_source_v6(command.app_id, command.source_address)
+            }
+            _ => Err(STATUS_INVALID_PARAMETER),
+        }
     }
 
     pub(crate) fn stop_app_interface_policies(&self) {
@@ -568,8 +578,8 @@ impl Device {
         file_object: *mut c_void,
     ) -> Result<(), NTSTATUS> {
         match command {
-            CommandType::SetAppInterface => {
-                crate::entry::set_app_interface(self, file_object, payload)?
+            CommandType::SetAppInterface | CommandType::SetAppSourceV4 | CommandType::SetAppSourceV6 => {
+                crate::entry::set_app_policy(self, file_object, command, payload)?
             }
             CommandType::SetAuthorizeOutboundUdpAtAle => {
                 let enabled = protocol::command::parse_boolean(payload)

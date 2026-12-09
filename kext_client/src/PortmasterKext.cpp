@@ -33,10 +33,14 @@ constexpr uint32_t kIoctlSetAuthorizeOutboundUdpAtAle = MakeCtlCode(0x805);
 constexpr uint32_t kIoctlSetInboundUdpPidFallback = MakeCtlCode(0x806);
 constexpr uint32_t kIoctlAbortUdpFlowV4 = MakeCtlCode(0x807);
 constexpr uint32_t kIoctlAbortUdpFlowV6 = MakeCtlCode(0x808);
+constexpr uint32_t kIoctlSetAppSourceV4 = MakeCtlCode(0x809);
+constexpr uint32_t kIoctlSetAppSourceV6 = MakeCtlCode(0x80a);
 static_assert(kIoctlSetAuthorizeOutboundUdpAtAle == 0x9c40e014);
 static_assert(kIoctlSetInboundUdpPidFallback == 0x9c40e018);
 static_assert(kIoctlAbortUdpFlowV4 == 0x9c40e01c);
 static_assert(kIoctlAbortUdpFlowV6 == 0x9c40e020);
+static_assert(kIoctlSetAppSourceV4 == 0x9c40e024);
+static_assert(kIoctlSetAppSourceV6 == 0x9c40e028);
 static_assert(kIoctlSetAppInterface == 0x9c40e010);
 static_assert(kIoctlStartProcessMonitoring == 0x9c40e00c);
 
@@ -418,8 +422,9 @@ bool Driver::StartProcessMonitoring(std::string& error, bool via_write) {
     return DeviceControl(kIoctlStartProcessMonitoring, nullptr, 0, error);
 }
 
-bool Driver::BuildAppInterfaceCommand(const std::wstring& path, uint64_t luid,
-                                       std::vector<uint8_t>& command, std::string& error) {
+bool Driver::BuildAppPolicyCommand(const std::wstring& path, CommandType type,
+                                   const uint8_t* fixed_header, size_t fixed_header_size,
+                                   std::vector<uint8_t>& command, std::string& error) {
     command.clear();
     if (path.empty() || path.find(wchar_t{}) != std::wstring::npos) {
         error = "application path is empty or contains an embedded NUL";
@@ -441,17 +446,48 @@ bool Driver::BuildAppInterfaceCommand(const std::wstring& path, uint64_t luid,
         error = "FwpmGetAppIdFromFileName returned an invalid UTF-16 app ID";
         return false;
     }
-    // Command 10: LUID:u64 LE, app_id_size:u32 LE, canonical UTF-16LE path.
-    command.resize(1 + 12 + app_id->size);
-    command[0] = static_cast<uint8_t>(CommandType::SetAppInterface);
-    for (unsigned i = 0; i < 8; ++i) {
-        command[1 + i] = static_cast<uint8_t>(luid >> (i * 8));
+
+    command.resize(1 + fixed_header_size + 4 + app_id->size);
+    command[0] = static_cast<uint8_t>(type);
+    if (fixed_header_size != 0) {
+        std::memcpy(command.data() + 1, fixed_header, fixed_header_size);
     }
+    const size_t size_offset = 1 + fixed_header_size;
     for (unsigned i = 0; i < 4; ++i) {
-        command[9 + i] = static_cast<uint8_t>(app_id->size >> (i * 8));
+        command[size_offset + i] = static_cast<uint8_t>(app_id->size >> (i * 8));
     }
-    std::memcpy(command.data() + 13, app_id->data, app_id->size);
+    std::memcpy(command.data() + size_offset + 4, app_id->data, app_id->size);
     return true;
+}
+
+bool Driver::BuildAppInterfaceCommand(const std::wstring& path, uint64_t luid,
+                                      std::vector<uint8_t>& command, std::string& error) {
+    uint8_t header[8] = {};
+    for (unsigned i = 0; i < 8; ++i) {
+        header[i] = static_cast<uint8_t>(luid >> (i * 8));
+    }
+    return BuildAppPolicyCommand(path, CommandType::SetAppInterface, header, sizeof(header),
+                                 command, error);
+}
+
+bool Driver::BuildAppSourceV4Command(const std::wstring& path, const uint8_t source_ip[4],
+                                     std::vector<uint8_t>& command, std::string& error) {
+    if (source_ip == nullptr) {
+        command.clear();
+        error = "IPv4 source address is null";
+        return false;
+    }
+    return BuildAppPolicyCommand(path, CommandType::SetAppSourceV4, source_ip, 4, command, error);
+}
+
+bool Driver::BuildAppSourceV6Command(const std::wstring& path, const uint8_t source_ip[16],
+                                     std::vector<uint8_t>& command, std::string& error) {
+    if (source_ip == nullptr) {
+        command.clear();
+        error = "IPv6 source address is null";
+        return false;
+    }
+    return BuildAppPolicyCommand(path, CommandType::SetAppSourceV6, source_ip, 16, command, error);
 }
 
 bool Driver::SetAppInterface(const std::wstring& path, uint64_t luid, std::string& error,
@@ -464,6 +500,32 @@ bool Driver::SetAppInterface(const std::wstring& path, uint64_t luid, std::strin
         return SendCommand(command.data(), command.size(), error);
     }
     return DeviceControl(kIoctlSetAppInterface, nullptr, 0, error, command.data() + 1,
+                         static_cast<uint32_t>(command.size() - 1));
+}
+
+bool Driver::SetAppSourceV4(const std::wstring& path, const uint8_t source_ip[4],
+                            std::string& error, bool via_write) {
+    std::vector<uint8_t> command;
+    if (!BuildAppSourceV4Command(path, source_ip, command, error)) {
+        return false;
+    }
+    if (via_write) {
+        return SendCommand(command.data(), command.size(), error);
+    }
+    return DeviceControl(kIoctlSetAppSourceV4, nullptr, 0, error, command.data() + 1,
+                         static_cast<uint32_t>(command.size() - 1));
+}
+
+bool Driver::SetAppSourceV6(const std::wstring& path, const uint8_t source_ip[16],
+                            std::string& error, bool via_write) {
+    std::vector<uint8_t> command;
+    if (!BuildAppSourceV6Command(path, source_ip, command, error)) {
+        return false;
+    }
+    if (via_write) {
+        return SendCommand(command.data(), command.size(), error);
+    }
+    return DeviceControl(kIoctlSetAppSourceV6, nullptr, 0, error, command.data() + 1,
                          static_cast<uint32_t>(command.size() - 1));
 }
 

@@ -23,6 +23,8 @@ pub enum CommandType {
     SetInboundUdpPidFallback = 12,
     AbortUdpFlowV4        = 13,
     AbortUdpFlowV6        = 14,
+    SetAppSourceV4        = 15,
+    SetAppSourceV6        = 16,
 }
 
 // These are private wire-layout markers. They must not be exposed as borrowed
@@ -123,8 +125,17 @@ pub struct SetAppInterface<'a> {
     pub app_id: &'a [u8],
 }
 
-// Payload: LUID:u64 LE, app_id_size:u32 LE, app_id:UTF-16LE (including NUL).
+/// Per-family source assignment; an all-zero address removes that family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetAppSource<'a, const N: usize> {
+    pub source_address: [u8; N],
+    pub app_id: &'a [u8],
+}
+
+// Address bytes are network order; sizes and LUID are little endian.
 pub const SET_APP_INTERFACE_HEADER_SIZE: usize = 12;
+pub const SET_APP_SOURCE_V4_HEADER_SIZE: usize = 8;
+pub const SET_APP_SOURCE_V6_HEADER_SIZE: usize = 20;
 pub const MAX_APP_ID_SIZE: usize = 65534;
 
 pub const VERDICT_PAYLOAD_SIZE: usize = size_of::<VerdictWire>();
@@ -158,6 +169,8 @@ impl CommandType {
             Self::AbortUdpFlowV4 => ABORT_UDP_FLOW_V4_PAYLOAD_SIZE,
             Self::AbortUdpFlowV6 => ABORT_UDP_FLOW_V6_PAYLOAD_SIZE,
             Self::SetAppInterface => SET_APP_INTERFACE_HEADER_SIZE,
+            Self::SetAppSourceV4 => SET_APP_SOURCE_V4_HEADER_SIZE,
+            Self::SetAppSourceV6 => SET_APP_SOURCE_V6_HEADER_SIZE,
             Self::SetAuthorizeOutboundUdpAtAle | Self::SetInboundUdpPidFallback => 1,
         }
     }
@@ -185,10 +198,17 @@ pub enum CommandParseError {
     },
 }
 
+fn app_id_size_offset(command: CommandType) -> Option<usize> {
+    match command {
+        CommandType::SetAppInterface => Some(8),
+        CommandType::SetAppSourceV4 => Some(4),
+        CommandType::SetAppSourceV6 => Some(16),
+        _ => None,
+    }
+}
+
 /// Splits the first complete command from a buffer of concatenated commands.
-///
-/// Fixed commands need no size prefix. SetAppInterface carries its app-ID byte
-/// length in the header so it can be safely followed by another command.
+/// App-policy commands carry an app-ID byte length after their LUID/address.
 pub fn split_first_command(bytes: &[u8]) -> Result<(CommandType, &[u8], &[u8]), CommandParseError> {
     let Some(value) = bytes.first().copied() else {
         return Err(CommandParseError::Empty);
@@ -198,12 +218,14 @@ pub fn split_first_command(bytes: &[u8]) -> Result<(CommandType, &[u8], &[u8]), 
     };
 
     let mut expected = command.payload_size();
-    if command == CommandType::SetAppInterface && bytes.len() > expected {
-        let size = read_u32_le(bytes, 9).unwrap() as usize;
-        if !valid_app_id_size(size) {
-            return Err(CommandParseError::InvalidPayloadLength { command });
+    if let Some(offset) = app_id_size_offset(command) {
+        if bytes.len() > expected {
+            let size = read_u32_le(bytes, 1 + offset).unwrap() as usize;
+            if !valid_app_id_size(size) {
+                return Err(CommandParseError::InvalidPayloadLength { command });
+            }
+            expected += size;
         }
-        expected += size;
     }
     let payload_end = 1 + expected;
     if bytes.len() < payload_end {
@@ -219,10 +241,10 @@ pub fn split_first_command(bytes: &[u8]) -> Result<(CommandType, &[u8], &[u8]), 
 
 /// Checks that a slice contains exactly one complete command payload.
 pub fn has_valid_payload_length(command: CommandType, payload: &[u8]) -> bool {
-    if command == CommandType::SetAppInterface {
-        return read_u32_le(payload, 8).is_some_and(|size| {
+    if let Some(offset) = app_id_size_offset(command) {
+        return read_u32_le(payload, offset).is_some_and(|size| {
             valid_app_id_size(size as usize)
-                && payload.len() == SET_APP_INTERFACE_HEADER_SIZE + size as usize
+                && payload.len() == command.payload_size() + size as usize
         });
     }
     payload.len() == command.payload_size()
@@ -259,7 +281,34 @@ pub fn parse_set_app_interface(bytes: &[u8]) -> Option<SetAppInterface<'_>> {
     if !has_valid_payload_length(CommandType::SetAppInterface, bytes) {
         return None;
     }
-    let app_id = &bytes[SET_APP_INTERFACE_HEADER_SIZE..];
+    Some(SetAppInterface {
+        luid: read_u64_le(bytes, 0)?,
+        app_id: parse_app_id(&bytes[SET_APP_INTERFACE_HEADER_SIZE..])?,
+    })
+}
+
+pub fn parse_set_app_source_v4(bytes: &[u8]) -> Option<SetAppSource<'_, 4>> {
+    parse_set_app_source(CommandType::SetAppSourceV4, bytes)
+}
+
+pub fn parse_set_app_source_v6(bytes: &[u8]) -> Option<SetAppSource<'_, 16>> {
+    parse_set_app_source(CommandType::SetAppSourceV6, bytes)
+}
+
+fn parse_set_app_source<const N: usize>(
+    command: CommandType,
+    bytes: &[u8],
+) -> Option<SetAppSource<'_, N>> {
+    if !has_valid_payload_length(command, bytes) {
+        return None;
+    }
+    Some(SetAppSource {
+        source_address: read_array(bytes, 0)?,
+        app_id: parse_app_id(&bytes[command.payload_size()..])?,
+    })
+}
+
+fn parse_app_id(app_id: &[u8]) -> Option<&[u8]> {
     // The wire buffer can be unaligned. Never cast it to a UTF-16 slice.
     if !app_id.starts_with(&[0x5c, 0]) || !app_id.ends_with(&[0, 0]) {
         return None;
@@ -270,10 +319,7 @@ pub fn parse_set_app_interface(bytes: &[u8]) -> Option<SetAppInterface<'_>> {
     if core::char::decode_utf16(units).any(|ch| !matches!(ch, Ok(ch) if ch != '\0')) {
         return None;
     }
-    Some(SetAppInterface {
-        luid: read_u64_le(bytes, 0)?,
-        app_id,
-    })
+    Some(app_id)
 }
 
 /// Runtime boolean settings use exactly one byte: 0 disables, 1 enables.
@@ -428,15 +474,18 @@ fn test_go_command_file() {
                     file.read_exact(&mut payload).unwrap();
                     assert!(parse_abort_udp_flow_v6(&payload).is_some());
                 }
-                CommandType::SetAppInterface => {
-                    let mut header = [0; SET_APP_INTERFACE_HEADER_SIZE];
-                    file.read_exact(&mut header).unwrap();
-                    let size = read_u32_le(&header, 8).unwrap() as usize;
+                CommandType::SetAppInterface
+                | CommandType::SetAppSourceV4
+                | CommandType::SetAppSourceV6 => {
+                    let mut buf = vec![0; command.payload_size()];
+                    file.read_exact(&mut buf).unwrap();
+                    let size =
+                        read_u32_le(&buf, app_id_size_offset(command).unwrap()).unwrap() as usize;
                     assert!(valid_app_id_size(size));
-                    let mut buf = header.to_vec();
-                    buf.resize(header.len() + size, 0);
-                    file.read_exact(&mut buf[header.len()..]).unwrap();
-                    assert!(parse_set_app_interface(&buf).is_some());
+                    let header_size = buf.len();
+                    buf.resize(header_size + size, 0);
+                    file.read_exact(&mut buf[header_size..]).unwrap();
+                    assert!(parse_app_id(&buf[header_size..]).is_some());
                 }
             }
         } else {
@@ -512,9 +561,7 @@ fn udp_flow_abort_commands_decode_exact_little_endian_tuples() {
     assert_eq!(CommandType::AbortUdpFlowV4 as u8, 13);
     assert_eq!(CommandType::AbortUdpFlowV6 as u8, 14);
 
-    let v4 = [
-        192, 0, 2, 10, 0x39, 0x30, 198, 51, 100, 20, 0x01, 0xbb,
-    ];
+    let v4 = [192, 0, 2, 10, 0x39, 0x30, 198, 51, 100, 20, 0xbb, 0x01];
     assert_eq!(
         parse_abort_udp_flow_v4(&v4),
         Some(AbortUdpFlowV4 {
@@ -526,21 +573,15 @@ fn udp_flow_abort_commands_decode_exact_little_endian_tuples() {
     );
 
     let v6 = [
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-        0x82, 0x9a,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-        0x35, 0x00,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x82, 0x9a, 0x20, 0x01, 0x0d,
+        0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x35, 0x00,
     ];
     assert_eq!(
         parse_abort_udp_flow_v6(&v6),
         Some(AbortUdpFlowV6 {
-            local_address: [
-                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-            ],
+            local_address: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,],
             local_port: 39_554,
-            remote_address: [
-                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-            ],
+            remote_address: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,],
             remote_port: 53,
         })
     );
@@ -551,7 +592,10 @@ fn udp_flow_abort_commands_decode_exact_little_endian_tuples() {
     ] {
         assert_eq!(command.payload_size(), payload_size);
         assert!(has_valid_payload_length(command, &vec![0; payload_size]));
-        assert!(!has_valid_payload_length(command, &vec![0; payload_size - 1]));
+        assert!(!has_valid_payload_length(
+            command,
+            &vec![0; payload_size - 1]
+        ));
     }
 }
 
@@ -675,6 +719,106 @@ fn app_interface_preserves_unicode_full_width_luid_and_unaligned_payload() {
             .luid,
         0
     );
+}
+
+#[test]
+fn app_source_commands_decode_network_order_addresses_and_mixed_batches() {
+    let path = concat!(r"\Device\Volume\Тест\应用_é🚀.exe", "\0");
+    let app_id: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let v4 = [10, 135, 94, 5];
+    let v6 = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5];
+    let mut batch = Vec::new();
+    for (command, id, address) in [
+        (CommandType::SetAppSourceV4, 15, &v4[..]),
+        (CommandType::SetAppSourceV6, 16, &v6[..]),
+    ] {
+        assert_eq!(command as u8, id);
+        assert_eq!(command.payload_size(), address.len() + 4);
+        batch.push(id);
+        batch.extend_from_slice(address);
+        batch.extend_from_slice(&(app_id.len() as u32).to_le_bytes());
+        batch.extend_from_slice(&app_id);
+    }
+    batch.push(CommandType::GetLogs as u8);
+    let (command, payload, rest) = split_first_command(&batch).unwrap();
+    assert_eq!(command, CommandType::SetAppSourceV4);
+    assert_eq!(
+        parse_set_app_source_v4(payload),
+        Some(SetAppSource {
+            source_address: v4,
+            app_id: &app_id
+        })
+    );
+    let (command, payload, rest) = split_first_command(rest).unwrap();
+    assert_eq!(command, CommandType::SetAppSourceV6);
+    assert_eq!(
+        parse_set_app_source_v6(payload),
+        Some(SetAppSource {
+            source_address: v6,
+            app_id: &app_id
+        })
+    );
+    assert_eq!(rest, &[CommandType::GetLogs as u8]);
+}
+
+#[test]
+fn app_source_commands_reject_bad_sizes_paths_and_truncated_writes() {
+    let valid_path = concat!(r"\device\volume\app.exe", "\0");
+    for command in [CommandType::SetAppSourceV4, CommandType::SetAppSourceV6] {
+        let offset = app_id_size_offset(command).unwrap();
+        let mut payload = vec![0; offset];
+        let app_id: Vec<u8> = valid_path
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        payload.extend_from_slice(&(app_id.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&app_id);
+        // All-zero source is valid removal, including from an unaligned WriteFile.
+        assert!(parse_app_id(&payload[command.payload_size()..]).is_some());
+        if command == CommandType::SetAppSourceV4 {
+            assert_eq!(
+                parse_set_app_source_v4(&payload).unwrap().source_address,
+                [0; 4]
+            );
+        } else {
+            assert_eq!(
+                parse_set_app_source_v6(&payload).unwrap().source_address,
+                [0; 16]
+            );
+        }
+        let mut wire = vec![command as u8];
+        wire.extend_from_slice(&payload);
+        for end in 1..wire.len() {
+            assert!(split_first_command(&wire[..end]).is_err());
+            assert!(!has_valid_payload_length(command, &wire[1..end]));
+        }
+        for size in [0u32, 1, 2, 3, 65535, u32::MAX] {
+            let mut malformed = wire.clone();
+            malformed[1 + offset..1 + offset + 4].copy_from_slice(&size.to_le_bytes());
+            assert!(split_first_command(&malformed).is_err());
+        }
+        for path in [
+            concat!(r"C:\app.exe", "\0"),
+            r"\app.exe",
+            "\\bad\0name.exe\0",
+        ] {
+            let app_id: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut malformed = vec![0; offset];
+            malformed.extend_from_slice(&(app_id.len() as u32).to_le_bytes());
+            malformed.extend_from_slice(&app_id);
+            assert!(parse_app_id(&malformed[command.payload_size()..]).is_none());
+            assert!(match command {
+                CommandType::SetAppSourceV4 => parse_set_app_source_v4(&malformed).is_none(),
+                _ => parse_set_app_source_v6(&malformed).is_none(),
+            });
+        }
+        let header = command.payload_size();
+        payload[header + 2..header + 4].copy_from_slice(&0xd800u16.to_le_bytes());
+        assert!(match command {
+            CommandType::SetAppSourceV4 => parse_set_app_source_v4(&payload).is_none(),
+            _ => parse_set_app_source_v6(&payload).is_none(),
+        });
+    }
 }
 
 #[test]

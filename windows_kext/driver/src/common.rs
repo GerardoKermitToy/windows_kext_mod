@@ -83,6 +83,18 @@ pub enum ControlCode {
         METHOD_BUFFERED,
         FILE_READ_DATA | FILE_WRITE_DATA
     ),
+    SetAppSourceV4 = ctl_code!(
+        SIOCTL_TYPE,
+        0x809,
+        METHOD_BUFFERED,
+        FILE_READ_DATA | FILE_WRITE_DATA
+    ),
+    SetAppSourceV6 = ctl_code!(
+        SIOCTL_TYPE,
+        0x80a,
+        METHOD_BUFFERED,
+        FILE_READ_DATA | FILE_WRITE_DATA
+    ),
 }
 
 impl Display for ControlCode {
@@ -98,6 +110,8 @@ impl Display for ControlCode {
             ControlCode::SetInboundUdpPidFallback => _ = write!(f, "SetInboundUdpPidFallback"),
             ControlCode::AbortUdpFlowV4 => _ = write!(f, "AbortUdpFlowV4"),
             ControlCode::AbortUdpFlowV6 => _ = write!(f, "AbortUdpFlowV6"),
+            ControlCode::SetAppSourceV4 => _ = write!(f, "SetAppSourceV4"),
+            ControlCode::SetAppSourceV6 => _ = write!(f, "SetAppSourceV6"),
         };
         return Ok(());
     }
@@ -107,6 +121,14 @@ impl Display for ControlCode {
 mod tests {
     use super::ControlCode;
     use num_traits::FromPrimitive;
+
+    #[test]
+    fn app_source_ioctl_codes_match_the_client_wire_contract() {
+        assert_eq!(ControlCode::SetAppSourceV4 as u32, 0x9c40e024);
+        assert_eq!(ControlCode::SetAppSourceV6 as u32, 0x9c40e028);
+        assert!(matches!(ControlCode::from_u32(0x9c40e024), Some(ControlCode::SetAppSourceV4)));
+        assert!(matches!(ControlCode::from_u32(0x9c40e028), Some(ControlCode::SetAppSourceV6)));
+    }
 
     #[test]
     fn udp_setting_ioctl_codes_match_the_client_wire_contract() {

@@ -52,32 +52,49 @@ verdict processing. See the
 [regression notes](../windows_kext/test/MULTICAST_LOOPBACK.md) for the exact
 scope, limitations and policy implications.
 
-## Monitor command-line interface selection
+## Monitor application routing policies
 
-Use `--app PATH` with exactly one interface selector:
+Use `--app PATH` with one policy kind:
 
-- `--interface INDEX_OR_ALIAS`: a nonzero decimal interface index, or the Windows
-  adapter alias (for example, `wg0` or `Ethernet 2`). The monitor resolves
-  it to a LUID using the documented IP Helper APIs.
-- `--interface-luid LUID`: the native 64-bit LUID in decimal or `0x` hexadecimal.
-  LUID zero removes an assignment. Other values must resolve to an existing
-  interface.
+- An interface selector:
+  - `--interface INDEX_OR_ALIAS`: a nonzero decimal interface index, or the Windows
+    adapter alias (for example, `wg0` or `Ethernet 2`). The monitor resolves it to a
+    LUID using the documented IP Helper APIs.
+  - `--interface-luid LUID`: the native 64-bit LUID in decimal or `0x` hexadecimal.
+    LUID zero removes the interface assignment. Other values must resolve to an
+    existing interface.
+- One or both per-family source selectors:
+  - `--source-ipv4 ADDRESS`: an exact local IPv4 literal. `0.0.0.0` removes only
+    the IPv4 source assignment.
+  - `--source-ipv6 ADDRESS`: an exact local IPv6 literal. `::` removes only the
+    IPv6 source assignment.
+
+Interface and source selectors are mutually exclusive. A source family may be
+specified once; IPv4 and IPv6 source selectors may appear together. The monitor
+rejects multicast source addresses, `255.255.255.255`, and IPv4-mapped IPv6
+literals. Nonzero source literals must be in the current local-unicast table before
+startup; the monitor does not try to validate a gateway, route, or the other family.
+
+`--app-policy-write` requires `--app` and sends the selected application policy
+command(s) through `WriteFile` instead of IOCTL. It applies to interface and source
+policies; IOCTL remains the default. It does not make a two-family source update
+atomic.
 
 ```bash
 ./kext_client/build/kext_monitor.exe --duration 30 --app "C:/Apps/client.exe" --interface 76 ./windows_kext/portmaster-kext.sys
 ```
 
 ```bash
-./kext_client/build/kext_monitor.exe --duration 30 --app "C:/Apps/client.exe" --interface "wg0" ./windows_kext/portmaster-kext.sys
+./kext_client/build/kext_monitor.exe --duration 30 --app "C:/Apps/client.exe" --source-ipv4 10.0.0.8 --source-ipv6 2001:db8::8 ./windows_kext/portmaster-kext.sys
 ```
 
 One application is supported per monitor run. A relative Unicode application path
-is resolved to an absolute path; the file and interface are checked before
-`netsh` or service installation. The monitor does **not** launch the application.
-After opening the device, it calls `SetAppInterface` over IOCTL and stops startup
-on failure. The policy applies to new connections from every instance of that
-executable path, including future instances, and is removed when the monitor
-closes the device or exits. Existing connections are not migrated. Status output
+is resolved to an absolute path; the file plus its selected interface or source
+address(es) are checked before `netsh` or service installation. The monitor does
+**not** launch the application. After opening the device it sends one interface
+command, or source commands sequentially in IPv4-then-IPv6 order. The two source
+updates are independently issued commands, not an atomic pair. If one fails, the
+monitor exits and its device cleanup removes the session's assignments. Status output
 is suppressed in `--process-events-only` mode; fatal diagnostics remain on stderr.
 
 ## Application interface policies
@@ -241,6 +258,81 @@ normal exception paths. Only the bounded `--loopback-child` mode is registered i
 CTest; it never opens or loads the driver.
 Successful IOCTL completion proves policy installation, not successful egress:
 OS support and a usable route on the selected interface remain necessary.
+
+## Application source-address policies
+
+`pmkext::Driver` exposes one command per IP family:
+
+```cpp
+bool SetAppSourceV4(const std::wstring& path, const uint8_t source_ip[4],
+                    std::string& error, bool via_write = false);
+bool SetAppSourceV6(const std::wstring& path, const uint8_t source_ip[16],
+                    std::string& error, bool via_write = false);
+```
+
+The source arrays contain raw network-order address bytes. A null array pointer is
+rejected. In the WFP `SOURCE_ADDRESS` IPv4 setting, the `FWP_UINT32` also keeps the
+raw network-order bytes (`IN_ADDR` representation), unlike IPv4 **filter
+conditions**, which use a host-order number. Runtime probes distinguish these:
+converting this setting to a host-order number causes `WSAEADDRNOTAVAIL`.
+As with `SetAppInterface`, `path` is resolved by
+`FwpmGetAppIdFromFileName0`, and the canonical UTF-16LE application-ID blob,
+including its NUL terminator, is sent unchanged. The V4 and V6 payloads are:
+
+```text
+V4 (8-byte header):
+source_address: [u8; 4]  raw network-order IPv4 bytes
+app_id_size:    u32 LE
+app_id:         canonical UTF-16LE app blob, including NUL
+
+V6 (20-byte header):
+source_address: [u8; 16] raw network-order IPv6 bytes
+app_id_size:    u32 LE
+app_id:         canonical UTF-16LE app blob, including NUL
+```
+
+| Family | METHOD_BUFFERED IOCTL | WriteFile form |
+| --- | --- | --- |
+| IPv4 | `CTL_CODE(40000, 0x809, METHOD_BUFFERED, FILE_READ_DATA \| FILE_WRITE_DATA)` = `0x9c40e024` | command byte `15` (`SetAppSourceV4`) followed by the V4 payload |
+| IPv6 | `CTL_CODE(40000, 0x80a, METHOD_BUFFERED, FILE_READ_DATA \| FILE_WRITE_DATA)` = `0x9c40e028` | command byte `16` (`SetAppSourceV6`) followed by the V6 payload |
+
+The default API transport is the corresponding IOCTL; `via_write = true` chooses
+the same command over `WriteFile`. Like the interface command, the app-ID size
+lets a variable-size write command be delimited in a concatenated write.
+
+An all-zero V4 address removes **only** the IPv4 source assignment; an all-zero V6
+address removes **only** the IPv6 source assignment. V4 and V6 source assignments
+coexist, so setting or removing one preserves the other. Every source command,
+including a zero removal, removes that application's interface assignment.
+Conversely, `SetAppInterface` with any LUID, including zero, removes both source
+assignments. These are separate per-application policy forms, so the monitor does
+not permit interface and source selectors in one invocation.
+
+A source-address assignment applies to new connections from all current and future
+instances of the executable path; it does not migrate an established connection.
+The address is a **local source address**, not a gateway or a general route target.
+It is not an application-level `bind()` call, and this interface does not promise a
+forced bind or fail-closed egress behavior. Successful command completion only
+reports command/policy installation; usable routing and actual egress remain an OS
+and network matter. The monitor checks a nonzero source against the current
+local-unicast table before service setup, while callers using the library directly
+must supply appropriate raw address bytes themselves.
+
+The explicit bounded source-policy runtime mode reuses the probe above:
+
+```powershell
+.\kext_client\build\app_interface_runtime.exe --duration 60 .\windows_kext\portmaster-kext.sys --source-address 10.135.94.5
+```
+
+It needs that IPv4 assigned locally, a different default source, and a local
+non-link-local IPv6 address. It inspects both source settings, checks IOCTL and
+WriteFile updates/removals and interface/source replacement in both directions,
+handle cleanup, shutdown, and local-address notification rebuilds. For IPv4 it
+checks the native WFP route and unbound socket's `getsockname`, completes a TCP
+handshake to `1.1.1.1:443`, and exchanges a UDP DNS query for `example.com` with
+`1.1.1.1:53`. The public peer must be reachable through the selected source's
+network. IPv6 policy storage/coexistence is checked without claiming end-to-end
+IPv6 connectivity. No persistent addresses or routes are added.
 
 ## Process lifecycle events
 

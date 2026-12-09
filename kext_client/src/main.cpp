@@ -53,6 +53,11 @@ struct Options {
     std::wstring app_interface;    // decimal interface index or Windows alias
     uint64_t app_interface_luid = 0;
     bool has_interface_luid = false;
+    uint8_t app_source_ipv4[4] = {};
+    uint8_t app_source_ipv6[16] = {};
+    bool has_source_ipv4 = false;
+    bool has_source_ipv6 = false;
+    bool app_policy_write = false;
     unsigned duration_s = 0;       // 0 = until Ctrl+C
     unsigned poll_ms = 1000;
     unsigned verdict_delay_ms = 0; // 0 = send immediately
@@ -190,6 +195,94 @@ bool ParseInterfaceLuid(const wchar_t* text, uint64_t& result) {
     return true;
 }
 
+bool IsZeroAddress(const uint8_t* address, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        if (address[i] != 0) return false;
+    }
+    return true;
+}
+
+bool IsIpv4Multicast(const uint8_t address[4]) {
+    return address[0] >= 224 && address[0] <= 239;
+}
+
+bool IsIpv4LimitedBroadcast(const uint8_t address[4]) {
+    return address[0] == 255 && address[1] == 255 && address[2] == 255 && address[3] == 255;
+}
+
+bool IsIpv4MappedIpv6(const uint8_t address[16]) {
+    for (unsigned i = 0; i < 10; ++i) {
+        if (address[i] != 0) return false;
+    }
+    return address[10] == 0xff && address[11] == 0xff;
+}
+
+bool ParseAppSourceAddress(ADDRESS_FAMILY family, const wchar_t* text, uint8_t* address,
+                           std::string& error) {
+    if (text == nullptr || *text == L'\0' || InetPtonW(family, text, address) != 1) {
+        error = family == AF_INET ? "must be an exact IPv4 literal"
+                                  : "must be an exact IPv6 literal";
+        return false;
+    }
+    if (family == AF_INET) {
+        if (IsIpv4Multicast(address)) {
+            error = "must not be an IPv4 multicast address";
+            return false;
+        }
+        if (IsIpv4LimitedBroadcast(address)) {
+            error = "must not be the IPv4 limited broadcast address";
+            return false;
+        }
+    } else {
+        if (address[0] == 0xff) {
+            error = "must not be an IPv6 multicast address";
+            return false;
+        }
+        if (IsIpv4MappedIpv6(address)) {
+            error = "must not be an IPv4-mapped IPv6 address";
+            return false;
+        }
+    }
+    // The all-zero address is deliberately valid: it removes that family's source assignment.
+    return true;
+}
+
+bool IsCurrentLocalUnicastSource(ADDRESS_FAMILY family, const uint8_t* address,
+                                 std::string& error) {
+    const size_t size = family == AF_INET ? 4 : 16;
+    if (IsZeroAddress(address, size)) {
+        return true;
+    }
+
+    PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+    const DWORD status = GetUnicastIpAddressTable(family, &table);
+    if (status != NO_ERROR || table == nullptr) {
+        error = std::string("GetUnicastIpAddressTable(") +
+            (family == AF_INET ? "IPv4" : "IPv6") + ") failed: error " +
+            std::to_string(status == NO_ERROR ? ERROR_NOT_FOUND : status);
+        return false;
+    }
+
+    bool found = false;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const uint8_t* current = family == AF_INET
+            ? reinterpret_cast<const uint8_t*>(&table->Table[i].Address.Ipv4.sin_addr)
+            : reinterpret_cast<const uint8_t*>(&table->Table[i].Address.Ipv6.sin6_addr);
+        if (std::memcmp(address, current, size) == 0) {
+            found = true;
+            break;
+        }
+    }
+    FreeMibTable(table);
+
+    if (!found) {
+        error = std::string(family == AF_INET ? "IPv4" : "IPv6") +
+            " source address is not a current local unicast address";
+        return false;
+    }
+    return true;
+}
+
 // Writes a record and flushes it.
 //
 // Flushing per record is deliberate. A redirected stdout is block-buffered, so
@@ -262,16 +355,27 @@ void PrintUsage() {
         "  Already-enabled state is unchanged; persistent settings are not changed.\n"
         "  --help and invalid arguments do not change this setting.\n"
         "\n"
-        "  --app PATH       set an interface policy for this executable path.\n"
-        "                   Does not launch the program. Requires exactly one of:\n"
+        "  --app PATH       set an interface or source-address policy for this executable path.\n"
+        "                   Does not launch the program. Choose one policy kind:\n"
         "  --interface INDEX_OR_ALIAS\n"
         "                   prefer this decimal interface index or Windows alias.\n"
         "  --interface-luid LUID\n"
         "                   native LUID in decimal or 0x hexadecimal; 0 removes.\n"
+        "  --source-ipv4 ADDRESS\n"
+        "                   local IPv4 source address; 0.0.0.0 removes IPv4 source.\n"
+        "  --source-ipv6 ADDRESS\n"
+        "                   local IPv6 source address; :: removes IPv6 source.\n"
+        "                   One or both source families are allowed, but source and\n"
+        "                   interface selectors are mutually exclusive. Source updates\n"
+        "                   run IPv4 then IPv6 and are not an atomic pair.\n"
         "                   One --app per run; applies to all instances at that path.\n"
         "                   The assignment is removed when the monitor exits.\n"
         "                   Only new connections use the policy. IPv4 and IPv6 route\n"
         "                   policies are enabled automatically at startup.\n"
+        "                   Source addresses are local addresses, not gateways.\n"
+        "                   Multicast, IPv4 broadcast, and IPv4-mapped IPv6 are rejected.\n"
+        "  --app-policy-write\n"
+        "                   send app interface/source policies using WriteFile instead of IOCTL.\n"
         "\n"
         "  --authorize-outbound-udp-at-ale\n"
         "                   experimentally authorize outbound UDP at ALE instead\n"
@@ -342,7 +446,9 @@ void PrintUsage() {
         "  kext_monitor.exe --duration 30 --verdict accept --match 192.168.219.15\n"
         "  kext_monitor.exe --duration 30 --verdict-delay-ms 250\n"
         "  kext_monitor.exe --duration 30 --app \"C:\\Apps\\client.exe\" --interface 76\n"
-        "  kext_monitor.exe --duration 30 --app \"C:\\Apps\\client.exe\" --interface \"wg0\"\n");
+        "  kext_monitor.exe --duration 30 --app \"C:\\Apps\\client.exe\" --interface \"wg0\"\n"
+        "  kext_monitor.exe --duration 30 --app \"C:\\Apps\\client.exe\" --source-ipv4 10.0.0.8\n"
+        "  kext_monitor.exe --duration 30 --app \"C:\\Apps\\client.exe\" --source-ipv4 10.0.0.8 --source-ipv6 2001:db8::8\n");
 }
 
 // Returns false on a malformed argument list.
@@ -403,6 +509,36 @@ bool ParseArgs(int argc, wchar_t** argv, Options& opt) {
                 return false;
             }
             opt.has_interface_luid = true;
+        } else if (a == L"--app-policy-write") {
+            if (opt.app_policy_write) {
+                std::printf("ERROR: --app-policy-write may be specified only once\n");
+                return false;
+            }
+            opt.app_policy_write = true;
+        } else if (a == L"--source-ipv4") {
+            if (opt.has_source_ipv4 || i + 1 >= argc || argv[i + 1][0] == L'\0' ||
+                std::wstring(argv[i + 1]).starts_with(L"--")) {
+                std::printf("ERROR: --source-ipv4 needs one IPv4 literal and may be specified only once\n");
+                return false;
+            }
+            std::string source_error;
+            if (!ParseAppSourceAddress(AF_INET, argv[++i], opt.app_source_ipv4, source_error)) {
+                std::printf("ERROR: --source-ipv4 %s\n", source_error.c_str());
+                return false;
+            }
+            opt.has_source_ipv4 = true;
+        } else if (a == L"--source-ipv6") {
+            if (opt.has_source_ipv6 || i + 1 >= argc || argv[i + 1][0] == L'\0' ||
+                std::wstring(argv[i + 1]).starts_with(L"--")) {
+                std::printf("ERROR: --source-ipv6 needs one IPv6 literal and may be specified only once\n");
+                return false;
+            }
+            std::string source_error;
+            if (!ParseAppSourceAddress(AF_INET6, argv[++i], opt.app_source_ipv6, source_error)) {
+                std::printf("ERROR: --source-ipv6 %s\n", source_error.c_str());
+                return false;
+            }
+            opt.has_source_ipv6 = true;
         } else if (a == L"--timestamps") {
             opt.timestamps = true;
         } else if (a == L"--process-events-only") {
@@ -635,8 +771,18 @@ bool ParseArgs(int argc, wchar_t** argv, Options& opt) {
         }
     }
 
-    if (opt.app_path.empty() != (opt.app_interface.empty() && !opt.has_interface_luid)) {
-        std::printf("ERROR: --app requires --interface or --interface-luid, and vice versa\n");
+    if (opt.app_policy_write && opt.app_path.empty()) {
+        std::printf("ERROR: --app-policy-write requires --app\n");
+        return false;
+    }
+    const bool has_interface_selector = !opt.app_interface.empty() || opt.has_interface_luid;
+    const bool has_source_selector = opt.has_source_ipv4 || opt.has_source_ipv6;
+    if (has_interface_selector && has_source_selector) {
+        std::printf("ERROR: interface selectors and source-address options are mutually exclusive\n");
+        return false;
+    }
+    if (opt.app_path.empty() == (has_interface_selector || has_source_selector)) {
+        std::printf("ERROR: --app requires an interface selector or source address, and vice versa\n");
         return false;
     }
 
@@ -710,7 +856,7 @@ std::wstring ResolveSysPath(const std::wstring& arg) {
     return path + L"portmaster-kext.sys";
 }
 
-bool ResolveAppInterface(Options& opt, std::string& error) {
+bool ResolveAppPolicy(Options& opt, std::string& error) {
     const DWORD capacity = GetFullPathNameW(opt.app_path.c_str(), 0, nullptr, nullptr);
     if (capacity == 0) {
         error = "GetFullPathNameW(application) failed: error " + std::to_string(GetLastError());
@@ -729,6 +875,19 @@ bool ResolveAppInterface(Options& opt, std::string& error) {
         return false;
     }
     opt.app_path = std::move(path);
+
+    if (opt.has_source_ipv4 &&
+        !IsCurrentLocalUnicastSource(AF_INET, opt.app_source_ipv4, error)) {
+        return false;
+    }
+    if (opt.has_source_ipv6 &&
+        !IsCurrentLocalUnicastSource(AF_INET6, opt.app_source_ipv6, error)) {
+        return false;
+    }
+
+    if (opt.app_interface.empty() && !opt.has_interface_luid) {
+        return true;
+    }
 
     NET_LUID luid = {};
     DWORD status = NO_ERROR;
@@ -810,9 +969,9 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     std::string error;
-    if (!opt.app_path.empty() && !ResolveAppInterface(opt, error)) {
+    if (!opt.app_path.empty() && !ResolveAppPolicy(opt, error)) {
         std::fprintf(opt.process_events_only ? stderr : stdout,
-                     "\nERROR: app interface options: %s\n", error.c_str());
+                     "\nERROR: app policy options: %s\n", error.c_str());
         return 1;
     }
     if (!pmkext::monitor::EnableRoutePolicies(error)) {
@@ -855,17 +1014,52 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     if (!opt.app_path.empty()) {
-        if (!driver.SetAppInterface(opt.app_path, opt.app_interface_luid, error)) {
-            std::fprintf(opt.process_events_only ? stderr : stdout,
-                         "\nERROR: set app interface failed: %s\n", error.c_str());
-            return 1;
-        }
-        if (!opt.process_events_only) {
-            if (opt.app_interface_luid == 0) {
-                std::wprintf(L"App interface policy removed: %s\n", opt.app_path.c_str());
-            } else {
-                std::wprintf(L"App interface: %s -> LUID %llu\n", opt.app_path.c_str(),
-                             static_cast<unsigned long long>(opt.app_interface_luid));
+        if (!opt.app_interface.empty() || opt.has_interface_luid) {
+            if (!driver.SetAppInterface(opt.app_path, opt.app_interface_luid, error, opt.app_policy_write)) {
+                std::fprintf(opt.process_events_only ? stderr : stdout,
+                             "\nERROR: set app interface failed: %s\n", error.c_str());
+                return 1;
+            }
+            if (!opt.process_events_only) {
+                if (opt.app_interface_luid == 0) {
+                    std::wprintf(L"App interface policy removed: %s\n", opt.app_path.c_str());
+                } else {
+                    std::wprintf(L"App interface: %s -> LUID %llu\n", opt.app_path.c_str(),
+                                 static_cast<unsigned long long>(opt.app_interface_luid));
+                }
+            }
+        } else {
+            // Each source command is atomic, but the pair is two commands.
+            // Any failure exits the monitor and cleanup removes session policies.
+            if (opt.has_source_ipv4) {
+                if (!driver.SetAppSourceV4(opt.app_path, opt.app_source_ipv4, error, opt.app_policy_write)) {
+                    std::fprintf(opt.process_events_only ? stderr : stdout,
+                                 "\nERROR: set app IPv4 source failed: %s\n", error.c_str());
+                    return 1;
+                }
+                if (!opt.process_events_only) {
+                    if (IsZeroAddress(opt.app_source_ipv4, sizeof(opt.app_source_ipv4))) {
+                        std::printf("App IPv4 source policy removed.\n");
+                    } else {
+                        const std::string source = pmkext::FormatIpv4(opt.app_source_ipv4);
+                        std::printf("App IPv4 source policy: %s\n", source.c_str());
+                    }
+                }
+            }
+            if (opt.has_source_ipv6) {
+                if (!driver.SetAppSourceV6(opt.app_path, opt.app_source_ipv6, error, opt.app_policy_write)) {
+                    std::fprintf(opt.process_events_only ? stderr : stdout,
+                                 "\nERROR: set app IPv6 source failed: %s\n", error.c_str());
+                    return 1;
+                }
+                if (!opt.process_events_only) {
+                    if (IsZeroAddress(opt.app_source_ipv6, sizeof(opt.app_source_ipv6))) {
+                        std::printf("App IPv6 source policy removed.\n");
+                    } else {
+                        const std::string source = pmkext::FormatIpv6(opt.app_source_ipv6);
+                        std::printf("App IPv6 source policy: %s\n", source.c_str());
+                    }
+                }
             }
         }
     }
