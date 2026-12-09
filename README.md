@@ -2,20 +2,20 @@
 
 # Modified Portmaster Windows Kernel Extension
 
-This repository contains a modified version of the original Portmaster Windows Kernel Extension. **Version 3.0.0.0 is not API-compatible with the original Portmaster Windows Kernel Extension.** The driver and its user-mode client must both support the version 3 connection-event format described below.
+This repository contains a modified version of the original Portmaster Windows Kernel Extension. **API version 3 is not API-compatible with the original Portmaster Windows Kernel Extension.** The driver and its user-mode client must both support the version 3 connection-event format described below.
 
 The modified driver is implemented in Rust as a `no_std` KMDF non-PnP Windows network driver. It registers Windows Filtering Platform (WFP) callouts, intercepts IPv4 and IPv6 traffic, delegates packet decisions to a user-mode process, caches verdicts, blocks or permits traffic, and collects TCP/UDP bandwidth statistics.
 
 ## API version and compatibility
 
-The current API version is **3.0.0.0**, stored as `[3, 0, 0, 0]` in [windows_kext/kextinterface/version.txt](windows_kext/kextinterface/version.txt) and returned as four raw bytes by `IOCTL_VERSION`.
+The current API version is **3.0.0.13**, stored as `[3, 0, 0, 13]` in [windows_kext/kextinterface/version.txt](windows_kext/kextinterface/version.txt) and returned as four raw bytes by `IOCTL_VERSION`.
 
 This is a **breaking API change**, not a drop-in replacement for the original driver or clients using the legacy connection-event layout:
 
 - `ConnectionIpv4` now uses `info_type = 7`, and `ConnectionIpv6` uses `info_type = 8`. Values `1` and `2` remain reserved for the legacy format; the version 3 driver does not emit that format.
 - Both connection events include `tid: u64`, `compartment_id: u32`, `condition_flags: u32`, `interface_index: u32`, and `sub_interface_index: u32` immediately after `process_id`. Their fixed payload sizes are now 59 bytes for IPv4 and 83 bytes for IPv6.
 - The former `IOCTL_GET_THREAD_ID` (`0x9C40E008`) and C++ `Driver::GetThreadId` method have been removed. Read `Connection::tid` directly from the decoded event; no per-request IOCTL lookup is needed.
-- The device paths, five-byte event framing, command IDs and layouts, verdict values, and log, connection-end, and bandwidth event formats are unchanged. These unchanged parts do **not** make the complete API compatible with the original implementation.
+- Device paths, five-byte event framing, the layouts of commands `0–8`, and log, connection-end, and bandwidth event formats are retained. Commands `9–16`, process events `9`/`10`, and the IOCTLs below extend the API. Verdict values `8`, `9`, and `11` are reserved and rejected; traffic redirection is not supported. These retained parts do **not** make the complete API compatible with the original implementation.
 
 Update the driver and client together. Clients must check `IOCTL_VERSION` and support the corresponding event IDs and layouts before processing traffic. A legacy client may reject or ignore the new decision requests and leave retained packets without verdicts. Unless stated otherwise, references to "the driver" below mean this modified version 3 implementation.
 
@@ -59,7 +59,7 @@ Only a DWORD value of exactly `1` enables the option. A missing value, a differe
 |---|---:|
 | `EnableInboundUdpCacheMissPidFallback` | `0` (disabled) |
 
-This registry option does not add commands or change the driver wire protocol.
+The registry initializes the PID-fallback setting at driver load. `SetInboundUdpPidFallback` (command `12` / IOCTL `0x9C40E018`) can override its in-memory value without reloading; that runtime setter does not modify the registry.
 
 ### `EnableInboundUdpCacheMissPidFallback`
 
@@ -153,6 +153,8 @@ When no event is available, the read waits. During shutdown, an already waiting 
 | `6` | `BandwidthStatsV6` | IPv6 bandwidth counters |
 | `7` | `ConnectionIpv4` | IPv4 packet-decision request with thread and routing metadata |
 | `8` | `ConnectionIpv6` | IPv6 packet-decision request with thread and routing metadata |
+| `9` | `ProcessCreated` | Packed `(pid: u64, parent_pid: u64)` entries; initial snapshot or live creates |
+| `10` | `ProcessTerminated` | Packed `pid: u64` entries for exited processes |
 
 ### `ConnectionIpv4` (`info_type = 7`)
 
@@ -223,6 +225,8 @@ In a connection event, this is the effective direction of the packet being decid
 | `4` | Transport/ALE | Transport-layer bytes; the initial outbound TCP connect normally has no captured payload |
 
 A connection event is a decision request, not a guarantee of one event per logical connection. While a decision is temporary or the connection remains `Undecided`, multiple packets with the same five-tuple can receive distinct IDs. A WFP indication containing multiple `NET_BUFFER` objects is split into one event and one request ID per packet. Every nonzero ID should receive exactly one `Verdict`, even when a UI or display filter hides the event.
+
+For the narrow loopback UDP multicast, IGMP, and ICMPv6 notification exceptions, the event still has a normal nonzero ID, but no packet is waiting for a verdict. Sending a verdict is safe: the driver recognizes the issued ID and ignores the reply. The wire format has no notification-only flag; clients should keep answering all connection events uniformly. See [the client notes](kext_client/README.md#loopback-multicast-and-control-notifications).
 
 `tid` is included directly in every version 3 connection event. For connection-associated requests, publication snapshots the TID from the exact live cache generation. For outbound TCP/UDP ALE attribution, a TID is captured only when the PID is neither unknown/System (`0` or `4`) nor the controller owning the driver handle; existing outbound execution-context and ICMP echo attribution also apply. An unavailable TID is `0`. The value is attributed to the observed request or connection and is not necessarily the thread that sent each subsequent packet. It is not the monitor's reader thread. No IOCTL query is required, and consuming or retiring the request does not invalidate metadata already carried by its event.
 
@@ -330,9 +334,22 @@ One `GetBandwidthStats` command can enqueue up to four records: TCPv4, TCPv6, UD
 
 Bandwidth records do not contain a PID.
 
+### `ProcessCreated` (`info_type = 9`) and `ProcessTerminated` (`info_type = 10`)
+
+Process collection is opt-in: loading the driver and opening the device do **not** start it. Send `StartProcessMonitoring` (command `9` or IOCTL `0x9C40E00C`) after opening the device. The driver publishes a full process inventory and then live creation/exit events on the same `ReadFile` stream.
+
+| Event | Entry fields, in wire order | Entry size | Entry count |
+|---|---|---:|---|
+| `ProcessCreated` | `pid: u64 LE`, `parent_pid: u64 LE` | 16 | `payload_size / 16` |
+| `ProcessTerminated` | `pid: u64 LE` | 8 | `payload_size / 8` |
+
+There is no count field, path/name, timestamp, snapshot marker, or subtype. Payload sizes must be multiples of the entry size; an empty payload is a valid empty batch. Initial snapshot entries and live creates have the same upsert-shaped format. A parent PID may refer to an already exited process; parent exit does not remove or reparent its live children. These records do not require verdicts.
+
+Each start request, including a repeated one, unregisters and drains the old callback, clears the internal inventory, and starts a fresh snapshot. Creation/exit notifications racing snapshot construction are journaled and replayed after the baseline. **Unread old frames, including partially read frames, remain queued in order**; there is no restart delimiter. Live events are queued immediately, independently of polling. Handle cleanup or shutdown stops and drains collection; the next device session is idle until it explicitly requests collection.
+
 ## Writing commands with `WriteFile`
 
-Every command begins with a one-byte `command_type`. There is no common length field because each command type has a fixed payload size.
+Every command begins with a one-byte `command_type`. There is no common length field. Most commands have fixed payload sizes; the application-policy commands `10`, `15`, and `16` carry their own `app_id_size` and therefore have variable lengths.
 
 One `WriteFile` call may contain several complete commands concatenated in order. A command cannot be split across separate `WriteFile` calls: an incomplete payload is invalid. An empty write, an unknown type, or a truncated command completes with `STATUS_INVALID_PARAMETER`.
 
@@ -349,6 +366,16 @@ Commands are applied in buffer order. If a later command in the same buffer is i
 | `6` | `GetBandwidthStats` | None | 1 |
 | `7` | `PrintMemoryStats` | None | 1 |
 | `8` | `CleanEndedConnections` | None | 1 |
+| `9` | `StartProcessMonitoring` | None | 1 |
+| `10` | `SetAppInterface` | `12 + N` bytes | `13 + N` |
+| `11` | `SetAuthorizeOutboundUdpAtAle` | 1 byte (`0`/`1`) | 2 |
+| `12` | `SetInboundUdpPidFallback` | 1 byte (`0`/`1`) | 2 |
+| `13` | `AbortUdpFlowV4` | 12 bytes | 13 |
+| `14` | `AbortUdpFlowV6` | 36 bytes | 37 |
+| `15` | `SetAppSourceV4` | `8 + N` bytes | `9 + N` |
+| `16` | `SetAppSourceV6` | `20 + N` bytes | `21 + N` |
+
+`N = app_id_size`, the canonical UTF-16LE native application path length in bytes, including its terminating NUL.
 
 ### `Shutdown` (`command_type = 0`)
 
@@ -370,7 +397,7 @@ Payload:
 | `0` | 8 | `id` (`u64 LE`) |
 | `8` | 1 | `verdict` |
 
-`id` must identify a still-pending `ConnectionIpv4` or `ConnectionIpv6` event. An unknown or already consumed ID does not fail `WriteFile`: the command completes successfully, but the driver writes `Verdict invalid id` to its log ring. An invalid numeric `verdict` completes with `STATUS_INVALID_PARAMETER` and does not consume the pending packet.
+`id` must identify a still-pending `ConnectionIpv4` or `ConnectionIpv6` event to affect a packet. An ID already issued and completed, including a notification-only ID, is ignored successfully. An ID never issued does not fail `WriteFile`, but the driver logs `Verdict invalid id`. An invalid numeric `verdict` completes with `STATUS_INVALID_PARAMETER` and does not consume a pending packet.
 
 | Value | Name | Semantics |
 |---:|---|---|
@@ -378,13 +405,15 @@ Payload:
 | `1` | `Undeterminable` | Fail closed without new requests while the cache instance remains alive |
 | `2` | `Accept` | Admit only the current retained packet; later packets require another decision |
 | `3` | `PermanentAccept` | Admit the current and later packets for this cache instance |
-| `4` | `Block` | Discard the retained packet; hard-block cached ALE and IP packet indications in both directions without new packet verdict requests |
+| `4` | `Block` | Reject eligible packets with TCP RST or ICMP Port Unreachable; cached decisions deny later indications without new packet verdict requests |
 | `5` | `PermanentBlock` | Hard-block the current and later packets for this cache instance |
 | `6` | `Drop` | Silently absorb the current packet; the decision is temporary |
 | `7` | `PermanentDrop` | Silently absorb later packets for this cache instance |
 | `10` | `Failed` | Fail closed, representing a persistent policy-decision failure |
 
-When ALE consumes cached `Block`, it returns a hard `FWP_ACTION_BLOCK` without `ABSORB` for both outbound and inbound authorization. The IP packet layer applies cached `Block` the same way in both directions, without another packet verdict request. The packet already retained for a userspace verdict is discarded through the existing completion path. Outbound UDP still defaults to packet-layer authorization; this change does not move it to ALE. No additional reauthorization, filter reset, TCP RST or ICMP generation is added. `Drop` retains its existing silent behavior.
+`Block` (`4`) is distinct from silent `Drop` and hard `PermanentBlock`. At the IP packet layer and eligible inbound ALE receive/accept paths, it discards the original and attempts a TCP reset or an ICMPv4/ICMPv6 Port Unreachable response to its sender. An outbound rejection is injected locally inbound; an inbound rejection is sent back to the peer. Responses are best-effort and subject to packet validation/suppression; their delivery is not guaranteed. Outbound ALE uses native denied-authorization semantics rather than synthesizing a response. Cached `Block` applies the same rejection policy without another userspace packet request. `PermanentBlock` does not enter this driver-generated response path; `Drop`/`PermanentDrop` remain silent.
+
+Denying an initial inbound ALE receive/accept with `Block`, `PermanentBlock`, `Drop`, or `PermanentDrop` retires that refused connection generation instead of leaving it waiting for a lifecycle callback. A denied tracked outbound UDP packet also triggers best-effort abort of that exact generation's WFP UDP flow; it never aborts a replacement socket merely because its tuple matches. Outbound UDP still defaults to packet-layer authorization unless command `11` enables experimental ALE mode.
 
 Values `8`, `9`, and `11` are reserved and rejected with `STATUS_INVALID_PARAMETER`
 by `Verdict`, `UpdateV4`, and `UpdateV6`. Remaining verdict values are unchanged,
@@ -428,9 +457,9 @@ There is no response event or separate indication that the tuple was found.
 
 ### `ClearCache` (`command_type = 4`)
 
-Clears the IPv4 and IPv6 connection caches and the TCP and UDP endpoint caches, reconciles remaining UDP lifecycle state, and resets the resettable ALE filters. It does not emit `ConnectionEnd` events for removed entries.
+Resets stored verdicts of **live** IPv4/IPv6 connection generations to `Undecided` and resets the resettable ALE filters to request reauthorization. It is a policy reset, not deletion of the connection or endpoint caches. Ended history, PID/TID attribution, connection-instance IDs, TCP/UDP endpoints, UDP flows, and native lifecycle associations remain intact. No `ConnectionEnd` events are emitted solely because of this command.
 
-`ClearCache` does not clear pending request IDs, bandwidth maps, the ICMP echo cache, or the log ring. A client can still receive request IDs that were published before the clear. A late verdict cannot be applied to a new connection that reused the old tuple.
+Pending request IDs and retained packets, bandwidth maps, the ICMP echo cache, the log ring, process collection, and application interface/source policies are not cleared. A late verdict can still decide its original live generation, but cannot be applied to a replacement connection that reused the tuple.
 
 ### `GetLogs` (`command_type = 5`)
 
@@ -459,13 +488,96 @@ The statistics are generated as log lines and do not enter the output stream by 
 
 Performs periodic state maintenance:
 
-- removes ended history after its 60-second grace period;
+- removes ended UDP history after 15 seconds and other ended history after 60 seconds;
 - ends untracked packet-layer fallback connections, including heuristic inbound UDP entries created by `EnableInboundUdpCacheMissPidFallback`, after 60 seconds of inactivity and emits their end events;
 - ends local TCP authorizations that have not reached `FLOW_ESTABLISHED` within 10 seconds;
 - reconciles stale UDP endpoint and flow registrations;
 - removes expired ICMP echo mappings.
 
 The user-mode client is responsible for sending this command periodically. The driver does not run this periodic sweep autonomously.
+
+### `StartProcessMonitoring` (`command_type = 9`)
+
+No payload. Starts a full process snapshot followed by live process notifications, or restarts an existing collection. It is equivalent to IOCTL `0x9C40E00C`; completion reports setup success/failure, not the end of snapshot delivery. See the `ProcessCreated`/`ProcessTerminated` layouts and restart semantics above.
+
+### `SetAppInterface` (`command_type = 10`)
+
+Selects a preferred interface for new IPv4 and IPv6 connections from **every instance of the executable at the specified path**, not a PID. The payload is:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| `0` | 8 | `luid: u64 LE` — native `NET_LUID::Value`, not an interface index |
+| `8` | 4 | `app_id_size: u32 LE` (`N`) |
+| `12` | N | `app_id` — canonical NUL-terminated UTF-16LE native path |
+
+`luid = 0` removes all route assignments for that app. **Every** interface command, including zero, removes both source-address assignments. A nonzero LUID installs `FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE` for both families; Windows selects the concrete local source address.
+
+### `SetAuthorizeOutboundUdpAtAle` (`command_type = 11`) and `SetInboundUdpPidFallback` (`command_type = 12`)
+
+Both payloads are exactly one byte: `0` disables, `1` enables. Other values or lengths fail with `STATUS_INVALID_PARAMETER`.
+
+- Command `11` changes the driver-wide `AUTHORIZE_OUTBOUND_UDP_AT_ALE` flag. The default is `false`: outbound UDP obtains its first packet verdict at the IP layer. Enabling experimental ALE authorization changes that path; **Registered I/O (RIO) is not supported in this mode**.
+- Command `12` changes `INBOUND_UDP_PID_FALLBACK_ENABLED`. Its initial value comes from the registry setting above.
+
+These atomic runtime settings affect subsequent classifications, not work already in progress. They do not write the registry, clear cached verdicts, or force existing connections to reauthorize. They last until another setter or driver unload. Their IOCTL equivalents are `0x9C40E014` and `0x9C40E018`.
+
+### `AbortUdpFlowV4` (`command_type = 13`) and `AbortUdpFlowV6` (`command_type = 14`)
+
+Best-effort abort of the active WFP UDP flow for an exact local/remote tuple. Payloads contain no protocol byte (UDP is implicit):
+
+| Field | IPv4 offset / size | IPv6 offset / size |
+|---|---|---|
+| `local_address` | `0 / 4` | `0 / 16` |
+| `local_port: u16 LE` | `4 / 2` | `16 / 2` |
+| `remote_address` | `6 / 4` | `18 / 16` |
+| `remote_port: u16 LE` | `10 / 2` | `34 / 2` |
+
+Payload sizes are 12/36 bytes; address bytes are network order. A valid request completes successfully even if no active flow exists, WFP has already ended it, or the abort cannot take effect. There is no result payload or flow ID. This is not a firewall rule, a tuple-wide permanent block, or a guarantee that the application socket closes; later traffic can establish another flow. IOCTL equivalents: `0x9C40E01C` and `0x9C40E020`.
+
+### `SetAppSourceV4` (`command_type = 15`)
+
+| Offset | Size | Field |
+|---:|---:|---|
+| `0` | 4 | `source_address` — raw IPv4 bytes in network order |
+| `4` | 4 | `app_id_size: u32 LE` (`N`) |
+| `8` | N | `app_id` — canonical NUL-terminated UTF-16LE native path |
+
+Selects a local IPv4 source with `FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS`. `0.0.0.0` removes only the IPv4 source assignment. The IOCTL is `0x9C40E024`.
+
+### `SetAppSourceV6` (`command_type = 16`)
+
+| Offset | Size | Field |
+|---:|---:|---|
+| `0` | 16 | `source_address` — raw IPv6 bytes in network order |
+| `16` | 4 | `app_id_size: u32 LE` (`N`) |
+| `20` | N | `app_id` — canonical NUL-terminated UTF-16LE native path |
+
+Selects a local IPv6 source with `FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS`. `::` removes only the IPv6 source assignment. The IOCTL is `0x9C40E028`.
+
+<a id="application-route-policies"></a>
+
+#### Shared application-route policy contract
+
+- `app_id` must come from `FwpmGetAppIdFromFileName0`, not a plain DOS path or PID. The driver applies native Unicode lowercase mapping for identity matching. `N` includes the UTF-16 NUL terminator and must be even, from 4 through 65,534 bytes. Malformed UTF-16, missing/embedded NULs, and truncated or incorrectly sized payloads are rejected.
+- IPv4 and IPv6 source assignments coexist for one app. Any source command, **including an all-zero removal**, removes the app's interface assignment while preserving the other source family. Any interface command removes both source assignments. Removing an absent assignment succeeds.
+- Source addresses are local addresses, not destinations or gateways. Nonzero addresses must be assigned locally and usable for the intended route. IPv4 multicast/limited broadcast and IPv6 multicast/IPv4-mapped source addresses are rejected. The monitor validates local unicast membership before loading the driver; the raw protocol and library do not guarantee reachability.
+- Copy source address bytes unchanged, for example from `IN_ADDR`/`IN6_ADDR`. Do **not** convert an IPv4 source through `ntohl()`/`htonl()` before serializing the four bytes. Internally WFP's IPv4 source setting uses the raw `IN_ADDR` representation, unlike its host-order IPv4 remote-address conditions.
+- Interface and source policies exclude **destination** `127.0.0.0/8`, `::1`, and every individual locally assigned IPv4/IPv6 unicast address on all interfaces. Those connections retain normal routing/source selection. Local addresses are excluded as single addresses, not entire subnets; there is no blanket exclusion for private, link-local, multicast, or broadcast ranges. An IPv6 local-address exclusion cannot distinguish scope IDs.
+- WFP matches `FWPM_CONDITION_ALE_APP_ID` plus disjoint permitted `FWPM_CONDITION_IP_REMOTE_ADDRESS` ranges. Local-address changes rebuild affected policies in one WFP transaction. Each policy command is transactional: a failed WFP update preserves the prior assignments. Two separate IPv4/IPv6 commands are **not** an atomic pair.
+- Assignments affect new connections only; they do not migrate established flows. Policies belong to the device owner's dynamic WFP session and end on handle cleanup or shutdown, **not** process exit. `ClearCache` does not remove them. Policies do not cover other executable paths or DNS requests issued by a separate DNS service.
+- These are routing preferences, not a socket `bind()` or a fail-closed firewall guarantee. Successful command completion proves policy installation, not successful egress. The target Windows 11 must export the newer kernel connection-policy APIs.
+
+Windows route-policy evaluation must be enabled separately for both IP stacks; WFP can accept policies while evaluation is disabled. For the current boot, run as Administrator:
+
+```powershell
+netsh interface ipv4 set global routepolicies=enabled store=active
+```
+
+```powershell
+netsh interface ipv6 set global routepolicies=enabled store=active
+```
+
+`kext_monitor` checks both settings and enables unconfirmed families through system `netsh` before loading the driver. The driver/library do not enable them automatically or modify metrics/routes; monitor activation remains enabled until changed or rebooted. The monitor supports `--app`, `--interface`/`--interface-luid`, `--source-ipv4`, `--source-ipv6`, and `--app-policy-write`. Source selectors can be combined but cannot be mixed with an interface selector. Always use `--duration` for tests. See [client usage and policy details](kext_client/README.md#application-source-address-policies).
 
 ## IOCTL API
 
@@ -481,10 +593,20 @@ The device handle must therefore have both read and write access.
 |---|---:|---:|---:|---|
 | `IOCTL_VERSION` | `0x9C40E000` | None | Exactly 4 bytes | Wire-interface version |
 | `IOCTL_SHUTDOWN_REQUEST` | `0x9C40E004` | None | None | Final driver shutdown |
+| `IOCTL_START_PROCESS_MONITORING` | `0x9C40E00C` | None | None | Start/restart process snapshot and live collection (command `9`) |
+| `IOCTL_SET_APP_INTERFACE` | `0x9C40E010` | `12 + N` bytes | None | Interface assignment (command `10`) |
+| `IOCTL_SET_AUTHORIZE_OUTBOUND_UDP_AT_ALE` | `0x9C40E014` | 1 byte (`0`/`1`) | None | Runtime UDP ALE mode (command `11`) |
+| `IOCTL_SET_INBOUND_UDP_PID_FALLBACK` | `0x9C40E018` | 1 byte (`0`/`1`) | None | Runtime UDP PID fallback (command `12`) |
+| `IOCTL_ABORT_UDP_FLOW_V4` | `0x9C40E01C` | 12 bytes | None | Best-effort IPv4 UDP flow abort (command `13`) |
+| `IOCTL_ABORT_UDP_FLOW_V6` | `0x9C40E020` | 36 bytes | None | Best-effort IPv6 UDP flow abort (command `14`) |
+| `IOCTL_SET_APP_SOURCE_V4` | `0x9C40E024` | `8 + N` bytes | None | IPv4 source assignment (command `15`) |
+| `IOCTL_SET_APP_SOURCE_V6` | `0x9C40E028` | `20 + N` bytes | None | IPv6 source assignment (command `16`) |
+
+`N = app_id_size`. Each IOCTL takes **only** its command's payload, without the leading `command_type` byte used by `WriteFile`. No IOCTL except `IOCTL_VERSION` returns a payload. Application-policy management failures are returned as errors; UDP abort is intentionally best-effort.
 
 ### `IOCTL_VERSION`
 
-Returns the four raw bytes stored in [windows_kext/kextinterface/version.txt](windows_kext/kextinterface/version.txt). The current version is `[3, 0, 0, 0]`, conventionally displayed as **3.0.0.0**; the returned bytes are `03 00 00 00`. This version requires the connection-event IDs and layouts documented above and is not compatible with the original Portmaster Windows Kernel Extension. If the output buffer is shorter than four bytes, the request completes with `STATUS_BUFFER_TOO_SMALL` and returns no partial result.
+Returns the four raw bytes stored in [windows_kext/kextinterface/version.txt](windows_kext/kextinterface/version.txt). The current version is `[3, 0, 0, 13]`, conventionally displayed as **3.0.0.13**; the returned bytes are `03 00 00 0D`. This version requires the connection-event IDs and layouts documented above and is not compatible with the original Portmaster Windows Kernel Extension. If the output buffer is shorter than four bytes, the request completes with `STATUS_BUFFER_TOO_SMALL` and returns no partial result.
 
 ### `IOCTL_SHUTDOWN_REQUEST`
 
@@ -496,19 +618,20 @@ The former `IOCTL_GET_THREAD_ID` (`0x9C40E008`, function `0x802`) is not support
 
 1. Configure any [registry settings](#registry-settings) before starting the kernel-driver service, or use an already installed release driver.
 2. Open `\\.\PortmasterKext` with `GENERIC_READ | GENERIC_WRITE`, share mode `0`, and `FILE_FLAG_OVERLAPPED`.
-3. Check `IOCTL_VERSION` and verify that the client supports the returned version before beginning protocol communication; version 3 requires `info_type` values `7`/`8` and the extended connection-event layouts.
+3. Check `IOCTL_VERSION` and verify that the client supports the returned version before beginning protocol communication; the current release is `3.0.0.13`, with connection event IDs `7`/`8`, process event IDs `9`/`10`, and commands `0–16`.
 4. Start one persistent overlapped read and assemble records independently of read boundaries.
-5. Read TID and routing metadata directly from each connection event. Respond to every nonzero connection request ID with a verdict; no metadata IOCTL is needed. Display filters must not suppress verdicts.
-6. Send `CleanEndedConnections` periodically and request logs or bandwidth statistics as needed.
-7. To terminate, issue `IOCTL_SHUTDOWN_REQUEST` or the `Shutdown` command.
-8. Wait for and reap the pending read, then close the device handle.
-9. Stop the service only after closing the handle. A non-PnP driver cannot finish unloading while its control device remains open.
+5. If needed, explicitly start process monitoring and configure application policies. Enable both Windows route-policy stacks before relying on interface/source assignments; opening the device alone does neither.
+6. Read TID and routing metadata directly from each connection event. Respond to every nonzero connection request ID with a verdict; no metadata IOCTL is needed. Display filters must not suppress verdicts.
+7. Send `CleanEndedConnections` periodically and request logs or bandwidth statistics as needed.
+8. To terminate, issue `IOCTL_SHUTDOWN_REQUEST` or the `Shutdown` command; this also stops process collection and removes application route policies.
+9. Wait for and reap the pending read, then close the device handle.
+10. Stop the service only after closing the handle. A non-PnP driver cannot finish unloading while its control device remains open.
 
 Do not forcibly terminate a controller with an open handle and then expect `sc stop` to complete: the service can remain in `STOP_PENDING`.
 
 ## C++ API (`kext_client`)
 
-The [kext_client/include/PortmasterKext.h](kext_client/include/PortmasterKext.h) header provides the `pmkext` namespace and decoded `Connection`, `ConnectionEnd`, `LogLine`, `BandwidthEntry`, and `BandwidthStats` structures.
+The [kext_client/include/PortmasterKext.h](kext_client/include/PortmasterKext.h) header provides the `pmkext` namespace and decoded `Connection`, `ConnectionEnd`, `LogLine`, `BandwidthEntry`, `BandwidthStats`, `ProcessCreated`, and `ProcessTerminated` structures.
 
 In addition to `process_id`, every decoded `Connection` exposes the version 3 metadata:
 
@@ -516,6 +639,7 @@ In addition to `process_id`, every decoded `Connection` exposes the version 3 me
 |---|---|---|
 | `tid` | `uint64_t` | Captured Windows thread ID, or `0` when unavailable |
 | `compartment_id` | `uint32_t` | WFP network compartment ID, or `0` when unavailable |
+| `condition_flags` | `uint32_t` | Raw `FWP_CONDITION_FLAG_*` mask from this indication |
 | `interface_index` | `uint32_t` | Interface index for the current WFP indication |
 | `sub_interface_index` | `uint32_t` | Subinterface index for the current WFP indication |
 
@@ -527,11 +651,19 @@ Read these members in `on_connection`; there is no `Driver::GetThreadId` method 
 |---|---|
 | `Driver(service_name)` | Constructs a controller; the default name is `PortmasterKext` |
 | `Install(sys_path, error, inbound_udp_pid_fallback = true)` | Creates and starts a demand-start kernel service using an absolute path; writes `EnableInboundUdpCacheMissPidFallback` from the optional argument; an existing service is treated as a conflict |
-| `Open(error)` | Opens the overlapped device handle and starts the named-pipe bridge server |
+| `Open(error)` | Opens the direct overlapped device handle; no named-pipe/RPC server and no automatic process collection |
 | `Run(handlers, poll_interval_ms)` | Reads and dispatches events until `Stop`; calls `on_poll` at the requested interval |
 | `Stop()` | Signals `Run` and submits the shutdown IOCTL once |
 | `GetVersion(out, error)` | Calls `IOCTL_VERSION` |
 | `RequestShutdown(error)` | Calls `IOCTL_SHUTDOWN_REQUEST` |
+| `StartProcessMonitoring(error, via_write = false)` | Explicitly starts/restarts the snapshot and live process events |
+| `SetAppInterface(path, luid, error, via_write = false)` | Assigns an interface for both families; removes both source assignments; zero removes all |
+| `SetAppSourceV4(path, source_ip[4], error, via_write = false)` | Assigns/removes an IPv4 source; preserves IPv6 source and removes any interface assignment |
+| `SetAppSourceV6(path, source_ip[16], error, via_write = false)` | Assigns/removes an IPv6 source; preserves IPv4 source and removes any interface assignment |
+| `SetAuthorizeOutboundUdpAtAle(enabled, error, via_write = false)` | Sets experimental runtime UDP ALE authorization |
+| `SetInboundUdpPidFallback(enabled, error, via_write = false)` | Sets the in-memory inbound UDP PID fallback |
+| `AbortUdpFlowV4(local_ip, local_port, remote_ip, remote_port, error, via_write = false)` | Best-effort IPv4 UDP flow abort |
+| `AbortUdpFlowV6(local_ip, local_port, remote_ip, remote_port, error, via_write = false)` | Best-effort IPv6 UDP flow abort |
 | `SendVerdict(id, verdict, error)` | Encodes and sends a `Verdict` command |
 | `RequestLogs(error)` | Sends `GetLogs` |
 | `RequestBandwidthStats(error)` | Sends `GetBandwidthStats` |
@@ -540,7 +672,7 @@ Read these members in `on_connection`; there is no `Driver::GetThreadId` method 
 | `RequestClearCache(error)` | Sends `ClearCache` |
 | `Cleanup()` | Closes the handle, stops only a service started by this object, and deletes only a service created by this object |
 
-`Driver` is non-copyable, and its destructor calls `Cleanup()`.
+`Driver` is non-copyable, and its destructor calls `Cleanup()`. Methods with `via_write` use IOCTL by default and the corresponding `WriteFile` command when it is `true`. Source/tuple addresses are raw network-order byte arrays; UDP API ports are host-order `uint16_t` values serialized as little-endian. A null source-address pointer is rejected. Application policy `path` is a fully qualified Unicode EXE filename; the library resolves its canonical WFP app ID.
 
 `Handlers` contains optional callbacks:
 
@@ -548,10 +680,12 @@ Read these members in `on_connection`; there is no `Driver::GetThreadId` method 
 - `on_connection_end(const ConnectionEnd&)`;
 - `on_log(const LogLine&)`;
 - `on_bandwidth(const BandwidthStats&)`;
+- `on_process_created(const std::vector<ProcessCreated>&)`;
+- `on_process_terminated(const std::vector<ProcessTerminated>&)`;
 - `on_warning(const std::string&)` for decoding and protocol warnings;
 - `on_poll()` for periodic commands.
 
-Event callbacks run on the reader thread, while `on_poll` runs on the thread that called `Run`. When a named-pipe client is connected to the bridge, complete raw driver records are forwarded to that client instead of being passed to the local event callbacks. The connected client is then responsible for returning verdicts.
+Event callbacks run on the reader thread, while `on_poll` runs on the thread that called `Run`. Process callbacks receive exactly the batch in one complete wire frame, including empty batches, without waiting for polling. All events go directly to local handlers; the client no longer starts a named-pipe bridge or forwards verdict responsibility to another client.
 
 The C++ class does not currently expose methods for `UpdateV4` or `UpdateV6`; these commands remain available through the raw driver protocol. The bundled Go reference still uses legacy connection-event IDs and layouts and must be migrated before it can serve as a version 3 controller.
 
